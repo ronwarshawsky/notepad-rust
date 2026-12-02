@@ -1,0 +1,18 @@
+﻿//! Read-only support for observed Microsoft Notepad session records.
+//! This does not establish compatibility with every version or permit cache writes.
+pub mod tab_state;
+mod source_file;
+pub mod text_file;
+pub mod cache;
+pub mod window_state;
+pub mod companion_state;
+pub mod session;
+pub mod backup;
+
+pub mod workspace;
+pub mod editor;
+pub mod import;
+pub mod file_save;
+pub mod startup;
+pub mod legacy;
+pub mod theme;
