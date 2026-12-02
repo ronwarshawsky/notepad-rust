@@ -1,5 +1,5 @@
 //! Durable NR session storage. The Microsoft Notepad profile is never modified.
-use crate::{text_file::Encoding, theme::Theme};
+use crate::{font::EditorFont, text_file::Encoding, theme::Theme};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     error::Error,
@@ -75,7 +75,7 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 5 {
+        if version > 6 {
             return Err(StoreError::Invalid(
                 "session database was created by a newer version",
             ));
@@ -96,6 +96,9 @@ impl Store {
         }
         if version <= 4 {
             tx.execute_batch("ALTER TABLE windows ADD COLUMN word_wrap INTEGER NOT NULL DEFAULT 0 CHECK(word_wrap IN (0,1)); ALTER TABLE app_settings ADD COLUMN status_visible INTEGER NOT NULL DEFAULT 1 CHECK(status_visible IN (0,1)); PRAGMA user_version=5;")?;
+        }
+        if version <= 5 {
+            tx.execute_batch("ALTER TABLE app_settings ADD COLUMN font_family TEXT NOT NULL DEFAULT 'Consolas'; ALTER TABLE app_settings ADD COLUMN font_size INTEGER NOT NULL DEFAULT 120 CHECK(font_size > 0); ALTER TABLE app_settings ADD COLUMN font_weight INTEGER NOT NULL DEFAULT 400 CHECK(font_weight BETWEEN 0 AND 1000); ALTER TABLE app_settings ADD COLUMN font_italic INTEGER NOT NULL DEFAULT 0 CHECK(font_italic IN (0,1)); PRAGMA user_version=6;")?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -120,6 +123,22 @@ impl Store {
     pub fn set_status_visible(&mut self, visible: bool) -> Result<(), StoreError> {
         if self.conn.execute("UPDATE app_settings SET status_visible=?1 WHERE id=1", [visible])? != 1 {
             return Err(StoreError::Invalid("status bar setting is missing"));
+        }
+        Ok(())
+    }
+
+    pub fn font(&self) -> Result<EditorFont, StoreError> {
+        let font = self.conn.query_row("SELECT font_family, font_size, font_weight, font_italic FROM app_settings WHERE id=1", [], |row| Ok(EditorFont {
+            family: row.get(0)?, size_tenths: row.get(1)?, weight: row.get(2)?, italic: row.get(3)?,
+        }))?;
+        if font.is_valid() { Ok(font) } else { Err(StoreError::Invalid("invalid editor font setting")) }
+    }
+
+    pub fn set_font(&mut self, font: &EditorFont) -> Result<(), StoreError> {
+        if !font.is_valid() { return Err(StoreError::Invalid("invalid editor font setting")); }
+        if self.conn.execute("UPDATE app_settings SET font_family=?1, font_size=?2, font_weight=?3, font_italic=?4 WHERE id=1",
+            params![font.family, font.size_tenths, font.weight, font.italic])? != 1 {
+            return Err(StoreError::Invalid("font setting is missing"));
         }
         Ok(())
     }
@@ -294,6 +313,36 @@ impl Store {
         if tx.execute("UPDATE tabs SET position=0 WHERE window_id=?1 AND position=?2 AND id=?3",
             params![source.id, source.active_tab as i64, source.tabs[source.active_tab].id])? != 1 {
             return Err(StoreError::Conflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Move one existing tab to a new window as one revision-checked transaction.
+    pub fn detach_tab(&mut self, source: &Window, position: usize, destination: &Window, remaining_active: usize) -> Result<(), StoreError> {
+        if source.tabs.len() < 2 || position >= source.tabs.len() || source.active_tab >= source.tabs.len()
+            || remaining_active >= source.tabs.len() - 1 || destination.id.is_empty()
+            || destination.revision != 0 || destination.active_tab != 0 || destination.width <= 0 || destination.height <= 0
+            || destination.tabs.len() != 1 || destination.tabs[0] != source.tabs[position] {
+            return Err(StoreError::Invalid("invalid tab detachment"));
+        }
+        let next = source.revision.checked_add(1).ok_or(StoreError::Invalid("window revision overflow"))?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE windows SET revision=?1, active_tab=?2 WHERE id=?3 AND revision=?4",
+            params![next, remaining_active as i64, source.id, source.revision])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        tx.execute("INSERT INTO windows(id, revision, x, y, width, height, active_tab, word_wrap) VALUES (?1, 1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![destination.id, destination.x, destination.y, destination.width, destination.height, destination.word_wrap])?;
+        if tx.execute("UPDATE tabs SET window_id=?1, position=0 WHERE window_id=?2 AND position=?3 AND id=?4",
+            params![destination.id, source.id, position as i64, source.tabs[position].id])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        for index in position + 1..source.tabs.len() {
+            if tx.execute("UPDATE tabs SET position=?1 WHERE window_id=?2 AND position=?3 AND id=?4",
+                params![(index - 1) as i64, source.id, index as i64, source.tabs[index].id])? != 1 {
+                return Err(StoreError::Conflict);
+            }
         }
         tx.commit()?;
         Ok(())

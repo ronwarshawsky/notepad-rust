@@ -1,6 +1,6 @@
 //! Session operations shared by the native editor and startup recovery.
 use crate::{
-    text_file::Encoding,
+    font::EditorFont, text_file::Encoding,
     theme::Theme,
     workspace::{Store, StoreError, Tab, Window},
 };
@@ -65,6 +65,7 @@ pub struct Editor {
     windows: Vec<Window>,
     theme: Theme,
     status_visible: bool,
+    font: EditorFont,
 }
 impl Editor {
     /// Open the database and recover every stored window; no record is changed
@@ -74,7 +75,8 @@ impl Editor {
         let windows = store.load()?;
         let theme = store.theme()?;
         let status_visible = store.status_visible()?;
-        Ok(Self { store, windows, theme, status_visible })
+        let font = store.font()?;
+        Ok(Self { store, windows, theme, status_visible, font })
     }
     pub fn theme(&self) -> Theme { self.theme }
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), EditorError> {
@@ -83,6 +85,12 @@ impl Editor {
         Ok(())
     }
     pub fn status_visible(&self) -> bool { self.status_visible }
+    pub fn font(&self) -> &EditorFont { &self.font }
+    pub fn set_font(&mut self, font: EditorFont) -> Result<(), EditorError> {
+        self.store.set_font(&font)?;
+        self.font = font;
+        Ok(())
+    }
     pub fn set_status_visible(&mut self, visible: bool) -> Result<(), EditorError> {
         self.store.set_status_visible(visible)?;
         self.status_visible = visible;
@@ -166,6 +174,46 @@ impl Editor {
             .expect("tab was just inserted"))
     }
 
+    /// Move a tab within one window while preserving the selected tab identity.
+    pub fn reorder_tab(&mut self, window_id: &str, tab_id: &str, destination: usize) -> Result<(), EditorError> {
+        let index = self.index(window_id)?;
+        let mut window = self.windows[index].clone();
+        let source = window.tabs.iter().position(|tab| tab.id == tab_id).ok_or(EditorError::TabNotFound)?;
+        if destination >= window.tabs.len() { return Err(EditorError::TabNotFound); }
+        if source == destination { return Ok(()); }
+        let selected = window.tabs[window.active_tab].id.clone();
+        let tab = window.tabs.remove(source);
+        window.tabs.insert(destination, tab);
+        window.active_tab = window.tabs.iter().position(|tab| tab.id == selected).ok_or(EditorError::TabNotFound)?;
+        self.store.save_window(&mut window)?;
+        self.windows[index] = window;
+        Ok(())
+    }
+
+    /// Detach a tab into a new window without rewriting its contents.
+    pub fn detach_tab(&mut self, window_id: &str, tab_id: &str, x: i32, y: i32) -> Result<Option<String>, EditorError> {
+        let index = self.index(window_id)?;
+        let source = &self.windows[index];
+        let position = source.tabs.iter().position(|tab| tab.id == tab_id).ok_or(EditorError::TabNotFound)?;
+        if source.tabs.len() < 2 { return Ok(None); }
+        let selected = &source.tabs[source.active_tab].id;
+        let remaining_active = if selected == tab_id { position.min(source.tabs.len() - 2) }
+            else if source.active_tab > position { source.active_tab - 1 }
+            else { source.active_tab };
+        let mut destination = Window {
+            id: new_id()?, revision: 0, x, y, width: source.width, height: source.height,
+            active_tab: 0, word_wrap: source.word_wrap, tabs: vec![source.tabs[position].clone()],
+        };
+        self.store.detach_tab(source, position, &destination, remaining_active)?;
+        self.windows[index].tabs.remove(position);
+        self.windows[index].active_tab = remaining_active;
+        self.windows[index].revision += 1;
+        destination.revision = 1;
+        let id = destination.id.clone();
+        self.windows.push(destination);
+        Ok(Some(id))
+    }
+
     /// Open a real file in a new tab without changing the source file. An
     /// unsupported encoding or embedded NUL is reported before session writes.
     pub fn open_file(&mut self, window_id: &str, path: &Path) -> Result<&Tab, EditorError> {
@@ -177,17 +225,25 @@ impl Editor {
         if file.text.contains('\0') {
             return Err(EditorError::UnsupportedText);
         }
+        let (text, dirty, selection) = if crate::text_file::is_log_file(&file.text) {
+            let timestamp = crate::datetime::local_datetime()
+                .map_err(|error| EditorError::File(std::io::Error::other(error)))?;
+            let text = crate::text_file::append_log_timestamp(&file.text, &timestamp);
+            let end = u32::try_from(text.encode_utf16().count())
+                .map_err(|_| EditorError::File(std::io::Error::other("the log is too large for the editor")))?;
+            (text, true, end)
+        } else { (file.text, false, 0) };
         let mut window = self.windows[index].clone();
         window.tabs.push(Tab {
             id: new_id()?,
             path: Some(path.to_path_buf()),
-            text: file.text,
+            text,
             encoding: file.encoding,
-            dirty: false,
+            dirty,
             baseline: Some(baseline),
             label: None,
-            selection_start: 0,
-            selection_end: 0,
+            selection_start: selection,
+            selection_end: selection,
         });
         window.active_tab = window.tabs.len() - 1;
         self.store.save_window(&mut window)?;
@@ -321,6 +377,22 @@ impl Editor {
             .save_tab(window_id, &mut self.windows[index].revision, &tab)?;
         self.windows[index].tabs[tab_index] = tab;
         Ok(())
+    }
+
+    /// Clear the modified marker only when the current encoded bytes exactly
+    /// match the baseline captured when this file was opened or last saved.
+    pub fn mark_clean_if_matches_saved(&mut self, window_id: &str, tab_id: &str) -> Result<bool, EditorError> {
+        let index = self.index(window_id)?;
+        let tab_index = self.windows[index].tabs.iter().position(|tab| tab.id == tab_id).ok_or(EditorError::TabNotFound)?;
+        let mut tab = self.windows[index].tabs[tab_index].clone();
+        let Some(baseline) = tab.baseline.filter(|_| tab.path.is_some() && tab.dirty) else { return Ok(false); };
+        let bytes = crate::text_file::TextFile { text: tab.text.clone(), encoding: tab.encoding }.encode();
+        let hash = crate::source_file::sha256(&bytes).map_err(|error| EditorError::File(std::io::Error::other(error)))?;
+        if hash != baseline { return Ok(false); }
+        tab.dirty = false;
+        self.store.save_tab(window_id, &mut self.windows[index].revision, &tab)?;
+        self.windows[index].tabs[tab_index] = tab;
+        Ok(true)
     }
 
     /// Save a tab to its existing path only when the file still matches the

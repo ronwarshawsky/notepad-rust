@@ -1,6 +1,44 @@
 use std::io;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding { CrLf, Lf, Cr }
+
+/// A Notepad log file has the exact marker on its first logical line.
+pub fn is_log_file(text: &str) -> bool {
+    text.strip_prefix(".LOG").is_some_and(|rest| rest.is_empty() || rest.starts_with('\r') || rest.starts_with('\n'))
+}
+
+/// Append a log entry without converting any existing line endings.
+pub fn append_log_timestamp(text: &str, timestamp: &str) -> String {
+    let ending = if text.starts_with(".LOG\r\n") { "\r\n" }
+        else if text.starts_with(".LOG\n") { "\n" }
+        else if text.starts_with(".LOG\r") { "\r" }
+        else { "\r\n" };
+    let mut result = String::with_capacity(text.len() + timestamp.len() + ending.len() * 2);
+    result.push_str(text);
+    if !text.ends_with('\r') && !text.ends_with('\n') { result.push_str(ending); }
+    result.push_str(timestamp);
+    result.push_str(ending);
+    result
+}
+
+/// Convert line separators without changing any other Unicode characters.
+pub fn convert_line_endings(text: &str, ending: LineEnding) -> String {
+    let replacement = match ending { LineEnding::CrLf => "\r\n", LineEnding::Lf => "\n", LineEnding::Cr => "\r" };
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') { chars.next(); }
+            result.push_str(replacement);
+        } else if ch == '\n' {
+            result.push_str(replacement);
+        } else { result.push(ch); }
+    }
+    result
+}
+
 /// Text encodings that can be decoded without guessing a legacy code page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {

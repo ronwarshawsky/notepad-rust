@@ -1,31 +1,36 @@
 #![windows_subsystem = "windows"]
+mod printing;
+mod spelling_ui;
 use rust_notepad::{
-    editor::Editor,
+    datetime, document_search, editor::Editor, font::EditorFont, history::History,
     import, legacy, session,
     startup::{self, StartupState},
     theme::Theme,
-    text_file::Encoding,
+    text_file::{self, Encoding, LineEnding},
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
     rc::Rc,
+    sync::OnceLock,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR},
     Graphics::Gdi::{
-        COLOR_WINDOW, InvalidateRect, UpdateWindow, CreateFontW, DeleteObject, HFONT, HBRUSH,
+        COLOR_WINDOW, InvalidateRect, UpdateWindow, CreateFontW, CreateFontIndirectW, DeleteObject, HFONT, HBRUSH,
+        ClientToScreen, GetDC, ReleaseDC, GetDeviceCaps, GetStockObject, DEFAULT_GUI_FONT, LOGPIXELSY, LOGFONTW,
         CreateSolidBrush, FillRect, FrameRect, DrawTextW, SetBkColor, SetTextColor, SetBkMode, SaveDC, RestoreDC,
         DT_SINGLELINE, DT_VCENTER, DT_END_ELLIPSIS, DT_NOPREFIX, TRANSPARENT,
         DEFAULT_CHARSET, CLEARTYPE_QUALITY, FIXED_PITCH, FF_MODERN, FW_NORMAL,
     },
-    System::{LibraryLoader::GetModuleHandleW, SystemServices::{SS_RIGHT, SS_CENTERIMAGE}, Threading::{CreateMutexW, GetCurrentThreadId}},
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE, Threading::{CreateMutexW, GetCurrentThreadId}},
     UI::{
         Controls::{Dialogs::*, *},
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
+        Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -35,6 +40,8 @@ const APP_SAVE_EDIT: u32 = WM_APP + 1;
 const APP_THEME_CHANGED: u32 = WM_APP + 2;
 const APP_STATUS_CHANGED: u32 = WM_APP + 3;
 const APP_REFRESH_STATUS: u32 = WM_APP + 4;
+const APP_FONT_CHANGED: u32 = WM_APP + 5;
+const APP_HISTORY_ERROR: u32 = WM_APP + 6;
 // Richedit.h / Commctrl.h edit-control zoom messages.
 const EM_GETZOOM: u32 = WM_USER + 224;
 const EM_SETZOOM: u32 = WM_USER + 225;
@@ -58,14 +65,29 @@ const CMD_COPY: usize = 132;
 const CMD_PASTE: usize = 133;
 const CMD_DELETE: usize = 134;
 const CMD_SELECT_ALL: usize = 135;
+const CMD_FIND: usize = 136;
+const CMD_REPLACE: usize = 137;
+const CMD_FIND_NEXT: usize = 138;
+const CMD_FIND_PREVIOUS: usize = 139;
 const CMD_ZOOM_IN: usize = 140;
 const CMD_ZOOM_OUT: usize = 141;
 const CMD_VIEW_ALL_TABS: usize = 142;
 const CMD_WORD_WRAP: usize = 143;
 const CMD_STATUS_BAR: usize = 144;
+const CMD_ZOOM_RESET: usize = 145;
+const CMD_INSERT_DATETIME: usize = 146;
+const CMD_GOTO: usize = 147;
+const CMD_REDO: usize = 148;
 const CMD_THEME_LIGHT: usize = 150;
 const CMD_THEME_DARK: usize = 151;
 const CMD_THEME_GRAY: usize = 152;
+const CMD_FONT: usize = 153;
+const CMD_EOL_CRLF: usize = 160;
+const CMD_EOL_LF: usize = 161;
+const CMD_EOL_CR: usize = 162;
+const CMD_PRINT: usize = 170;
+const CMD_PAGE_SETUP: usize = 171;
+const CMD_SPELLING: usize = 172;
 const EDIT_ID: usize = 201;
 const TAB_ID: usize = 202;
 const STATUS_ID: usize = 203;
@@ -73,7 +95,11 @@ const SEARCH_EDIT_ID: usize = 301;
 const SEARCH_LIST_ID: usize = 302;
 const SEARCH_COUNT_ID: usize = 303;
 const SEARCH_LABEL_ID: usize = 304;
-thread_local! { static WINDOWS: Cell<usize> = const { Cell::new(0) }; }
+const GOTO_EDIT_ID: usize = 401;
+thread_local! {
+    static WINDOWS: Cell<usize> = const { Cell::new(0) };
+    static HISTORIES: RefCell<HashMap<String, History>> = RefCell::new(HashMap::new());
+}
 
 type SharedEditor = Rc<RefCell<Editor>>;
 struct WindowData {
@@ -83,14 +109,55 @@ struct WindowData {
     tabs: HWND,
     status: HWND,
     font: HFONT,
+    status_font: HFONT,
     theme: Theme,
     brushes: [HBRUSH; 5],
     tooltip_text: Vec<u16>,
     pressed_close: RefCell<Option<String>>,
+    tab_drag: RefCell<Option<TabDrag>>,
     status_pending: Cell<bool>,
     loading: Cell<bool>,
     display_safe: Cell<bool>,
+    find: Option<Box<FindDialog>>,
+    document_stats: Cell<DocumentStats>,
+    goto: HWND,
+    spelling: HWND,
+    history_text: RefCell<String>,
+    history_replaying: Cell<bool>,
+    history_selection: Cell<(u32, u32)>,
+    history_error: RefCell<Option<String>>,
+    history_generation: Cell<u64>,
+    pending_high_surrogate: Cell<Option<u16>>,
+    unicode_batch: Cell<bool>,
+    edit_operation_depth: Cell<u32>,
 }
+
+struct TabDrag { tab_id: String, x: i32, y: i32, dragging: bool }
+
+#[derive(Clone, Copy)]
+struct DocumentStats { characters: usize, endings: &'static str }
+
+fn document_stats(text: &str) -> DocumentStats {
+    let mut kinds = 0u8;
+    let bytes = text.as_bytes();
+    for position in memchr::memchr2_iter(b'\r', b'\n', bytes) {
+        if bytes[position] == b'\r' {
+            kinds |= if bytes.get(position + 1) == Some(&b'\n') { 1 } else { 4 };
+        } else if position == 0 || bytes[position - 1] != b'\r' { kinds |= 2; }
+    }
+    let count = if text.is_ascii() { text.len() } else { text.chars().count() };
+    DocumentStats { characters: count, endings: match kinds { 0 => "No line endings", 1 => "CRLF", 2 => "LF", 4 => "CR", _ => "Mixed" } }
+}
+
+struct FindDialog {
+    params: FINDREPLACEW,
+    search: [u16; 4096],
+    replacement: [u16; 4096],
+    hwnd: HWND,
+    replacing: bool,
+}
+
+static FIND_MESSAGE: OnceLock<u32> = OnceLock::new();
 
 struct SearchRow {
     window_id: String,
@@ -176,6 +243,7 @@ unsafe fn apply_theme(hwnd: HWND, state: *mut WindowData, theme: Theme) -> bool 
         if !(*state).edit.is_null() { InvalidateRect((*state).edit, ptr::null(), 1); }
         if !(*state).tabs.is_null() { InvalidateRect((*state).tabs, ptr::null(), 1); }
         if !(*state).status.is_null() { InvalidateRect((*state).status, ptr::null(), 1); }
+        if !(*state).spelling.is_null() { PostMessageW((*state).spelling, APP_THEME_CHANGED, 0, 0); }
         true
     }
 }
@@ -205,23 +273,282 @@ unsafe extern "system" fn notify_status_visibility(hwnd: HWND, _: LPARAM) -> i32
     1
 }
 
+unsafe extern "system" fn notify_font(hwnd: HWND, _: LPARAM) -> i32 {
+    unsafe {
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if length > 0 && String::from_utf16_lossy(&class[..length as usize]) == "RustNotepadWindow" {
+            PostMessageW(hwnd, APP_FONT_CHANGED, 0, 0);
+        }
+    }
+    1
+}
+
+unsafe fn active_tab_id(state: *mut WindowData) -> Option<String> {
+    unsafe {
+        let editor = (*state).editor.borrow();
+        editor.windows().iter().find(|window| window.id == (*state).id)
+            .map(|window| window.tabs[window.active_tab].id.clone())
+    }
+}
+
+unsafe fn record_history(hwnd: HWND, state: *mut WindowData, before: &str, after: &str, before_selection: (u32, u32), after_selection: (u32, u32)) {
+    unsafe {
+        if before == after { return; }
+        let Some(tab_id) = active_tab_id(state) else { return; };
+        let result = HISTORIES.with(|histories| histories.borrow_mut().entry(tab_id.clone()).or_default()
+            .record(before, after, before_selection, after_selection));
+        if let Err(error) = result {
+            HISTORIES.with(|histories| { histories.borrow_mut().remove(&tab_id); });
+            *(*state).history_error.borrow_mut() = Some(format!("Undo history for this tab could not be preserved: {error}. The text is still in the editor."));
+            PostMessageW(hwnd, APP_HISTORY_ERROR, 0, 0);
+        } else {
+            (*state).history_generation.set((*state).history_generation.get().wrapping_add(1));
+        }
+    }
+}
+
+unsafe fn capture_edit_change(hwnd: HWND, state: *mut WindowData) -> bool {
+    unsafe {
+        let Ok(after) = read_edit((*state).edit) else { return false; };
+        let before = (*state).history_text.borrow();
+        if *before == after { return false; }
+        record_history(hwnd, state, &before, &after, (*state).history_selection.get(), edit_selection((*state).edit));
+        drop(before);
+        *(*state).history_text.borrow_mut() = after;
+        true
+    }
+}
+
+unsafe fn update_history_selection(state: *mut WindowData) {
+    unsafe {
+        let selection = edit_selection((*state).edit);
+        (*state).history_selection.set(selection);
+        if let Some(tab_id) = active_tab_id(state) {
+            HISTORIES.with(|histories| { if let Some(history) = histories.borrow_mut().get_mut(&tab_id) { history.update_after_selection(selection); } });
+        }
+    }
+}
+
+unsafe fn history_action(hwnd: HWND, state: *mut WindowData, redo: bool) -> Result<bool, String> {
+    unsafe {
+        if !(*state).display_safe.get() { return Err("This tab cannot be edited safely.".into()); }
+        let tab_id = active_tab_id(state).ok_or("The current tab is no longer available.")?;
+        let current = read_edit((*state).edit).map_err(str::to_owned)?;
+        if *(*state).history_text.borrow() != current { return Err("The editor text changed before undo could be applied.")?; }
+        let plan = HISTORIES.with(|histories| histories.borrow().get(&tab_id)
+            .map(|history| history.plan(&current, redo)).transpose()).map_err(str::to_owned)?.flatten();
+        let Some(plan) = plan else { return Ok(false); };
+        let original_selection = edit_selection((*state).edit);
+        (*state).history_replaying.set(true);
+        SendMessageW((*state).edit, EM_SETSEL, plan.start as usize, plan.end as isize);
+        SendMessageW((*state).edit, EM_REPLACESEL, 0, wide(&plan.replacement).as_ptr() as isize);
+        let exact = read_edit((*state).edit).ok().as_deref() == Some(plan.text.as_str());
+        if !exact {
+            let restored = SetWindowTextW((*state).edit, wide(&current).as_ptr()) != 0
+                && read_edit((*state).edit).ok().as_deref() == Some(current.as_str());
+            if restored { SendMessageW((*state).edit, EM_SETSEL, original_selection.0 as usize, original_selection.1 as isize); }
+            else { (*state).display_safe.set(false); SendMessageW((*state).edit, EM_SETREADONLY, 1, 0); }
+            (*state).history_replaying.set(false);
+            return Err(if restored { "The undo operation could not be applied exactly; the original text was retained." } else { "The editor could not be restored. The saved session text remains available; keep this window open." }.into());
+        }
+        *(*state).history_text.borrow_mut() = plan.text;
+        SendMessageW((*state).edit, EM_SETSEL, plan.selection.0 as usize, plan.selection.1 as isize);
+        SendMessageW((*state).edit, EM_SCROLLCARET, 0, 0);
+        (*state).history_selection.set(edit_selection((*state).edit));
+        (*state).history_replaying.set(false);
+        HISTORIES.with(|histories| histories.borrow_mut().get_mut(&tab_id).ok_or("Undo history disappeared")?.commit(redo)).map_err(str::to_owned)?;
+        if !persist_edit(hwnd, state) { return Err("The edit could not be saved in the NR session.".into()); }
+        let clean = (*state).editor.borrow_mut().mark_clean_if_matches_saved(&(*state).id, &tab_id).map_err(|error| error.to_string())?;
+        if clean { refresh_active_title(hwnd, state); }
+        Ok(true)
+    }
+}
+
+unsafe fn logical_font(hwnd: HWND, font: &EditorFont) -> Result<LOGFONTW, String> {
+    unsafe {
+        if !font.is_valid() { return Err("The editor font setting is invalid.".into()); }
+        let dc = GetDC(hwnd);
+        if dc.is_null() { return Err("Could not read the screen resolution for the editor font.".into()); }
+        let dpi = GetDeviceCaps(dc, LOGPIXELSY as i32);
+        ReleaseDC(hwnd, dc);
+        if dpi <= 0 { return Err("Could not read the screen resolution for the editor font.".into()); }
+        let mut logical: LOGFONTW = std::mem::zeroed();
+        let pixel_height = (i64::from(font.size_tenths) * i64::from(dpi) + 360) / 720;
+        if pixel_height <= 0 || pixel_height > i64::from(i32::MAX) { return Err("The selected font size cannot be displayed.".into()); }
+        logical.lfHeight = -(pixel_height as i32);
+        logical.lfWeight = font.weight;
+        logical.lfItalic = u8::from(font.italic);
+        logical.lfCharSet = DEFAULT_CHARSET;
+        logical.lfQuality = CLEARTYPE_QUALITY;
+        for (slot, unit) in logical.lfFaceName.iter_mut().zip(font.family.encode_utf16()) { *slot = unit; }
+        Ok(logical)
+    }
+}
+
+unsafe fn apply_editor_font(hwnd: HWND, state: *mut WindowData, font: &EditorFont) -> Result<(), String> {
+    unsafe {
+        let logical = logical_font(hwnd, font)?;
+        let new_font = CreateFontIndirectW(&logical);
+        if new_font.is_null() { return Err("Could not create the editor font.".into()); }
+        let old = (*state).font;
+        (*state).font = new_font;
+        SendMessageW((*state).edit, WM_SETFONT, new_font as usize, 1);
+        if !old.is_null() { DeleteObject(old); }
+        Ok(())
+    }
+}
+
+unsafe fn choose_editor_font(hwnd: HWND, state: *mut WindowData) -> Result<(), String> {
+    unsafe {
+        let current = (*state).editor.borrow().font().clone();
+        let mut logical = logical_font(hwnd, &current)?;
+        let mut dialog: CHOOSEFONTW = std::mem::zeroed();
+        dialog.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+        dialog.hwndOwner = hwnd;
+        dialog.lpLogFont = &mut logical;
+        dialog.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSCRIPTSEL | CF_FORCEFONTEXIST;
+        if ChooseFontW(&mut dialog) == 0 {
+            let error = CommDlgExtendedError();
+            return if error == 0 { Ok(()) } else { Err(format!("Could not open the font chooser (Windows error {error}).")) };
+        }
+        let end = logical.lfFaceName.iter().position(|&unit| unit == 0).unwrap_or(logical.lfFaceName.len());
+        let font = EditorFont { family: String::from_utf16(&logical.lfFaceName[..end]).map_err(|_| "Invalid font name")?,
+            size_tenths: dialog.iPointSize, weight: logical.lfWeight, italic: logical.lfItalic != 0 };
+        if !font.is_valid() { return Err("The selected font could not be saved.".into()); }
+        let test = CreateFontIndirectW(&logical_font(hwnd, &font)?);
+        if test.is_null() { return Err("Could not create the selected font.".into()); }
+        DeleteObject(test);
+        (*state).editor.borrow_mut().set_font(font).map_err(|error| error.to_string())?;
+        EnumThreadWindows(GetCurrentThreadId(), Some(notify_font), 0);
+        Ok(())
+    }
+}
+
 unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, reference: usize) -> LRESULT {
     unsafe {
+        let state = reference as *mut WindowData;
         if message == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(edit_subclass), id);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
+        if !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() {
+            if message == WM_CONTEXTMENU {
+                show_editor_context_menu(hwnd, state, lparam);
+                return 0;
+            }
+            if message == EM_CANUNDO {
+                let available = active_tab_id(state).is_some_and(|id| HISTORIES.with(|histories| histories.borrow().get(&id).is_some_and(History::can_undo)));
+                return isize::from(available);
+            }
+            let action = if message == EM_UNDO || message == WM_UNDO || (message == WM_CHAR && wparam == 26) { Some(false) }
+                else if message == WM_CHAR && wparam == 25 { Some(true) } else { None };
+            if let Some(redo) = action {
+                let parent = GetParent(hwnd);
+                return match history_action(parent, state, redo) {
+                    Ok(applied) => isize::from(applied),
+                    Err(error) => { alert(parent, &error); 0 }
+                };
+            }
+            if message == WM_CHAR {
+                let unit = wparam as u32;
+                if (0xd800..=0xdbff).contains(&unit) {
+                    if (*state).pending_high_surrogate.replace(Some(unit as u16)).is_some() {
+                        alert(GetParent(hwnd), "An incomplete Unicode character could not be inserted.");
+                    }
+                    return 0;
+                }
+                if (0xdc00..=0xdfff).contains(&unit) {
+                    let Some(high) = (*state).pending_high_surrogate.take() else {
+                        alert(GetParent(hwnd), "An incomplete Unicode character could not be inserted.");
+                        return 0;
+                    };
+                    let before_selection = (*state).history_selection.get();
+                    (*state).unicode_batch.set(true);
+                    DefSubclassProc(hwnd, WM_CHAR, high as usize, lparam);
+                    let result = DefSubclassProc(hwnd, WM_CHAR, unit as usize, lparam);
+                    (*state).unicode_batch.set(false);
+                    match read_edit(hwnd) {
+                        Ok(after) => {
+                            let before = (*state).history_text.borrow();
+                            let after_selection = edit_selection(hwnd);
+                            record_history(GetParent(hwnd), state, &before, &after, before_selection, after_selection);
+                            drop(before);
+                            *(*state).history_text.borrow_mut() = after;
+                            (*state).history_selection.set(after_selection);
+                            PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
+                            PostMessageW(GetParent(hwnd), APP_REFRESH_STATUS, 0, 0);
+                        }
+                        Err(_) => {
+                            (*state).display_safe.set(false);
+                            SendMessageW(hwnd, EM_SETREADONLY, 1, 0);
+                            alert(GetParent(hwnd), "The editor could not complete a Unicode character. The saved session text remains available; keep this window open.");
+                        }
+                    }
+                    return result;
+                }
+                if (*state).pending_high_surrogate.take().is_some() {
+                    alert(GetParent(hwnd), "An incomplete Unicode character could not be inserted.");
+                }
+            }
+        }
+        let generation = if state.is_null() { 0 } else { (*state).history_generation.get() };
+        let operation = !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get()
+            && (matches!(message, WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | EM_REPLACESEL | WM_IME_COMPOSITION)
+                || (message == WM_KEYDOWN && matches!(wparam, 0x08 | 0x2e)));
+        if operation { (*state).edit_operation_depth.set((*state).edit_operation_depth.get() + 1); }
         let result = DefSubclassProc(hwnd, message, wparam, lparam);
-        let update = matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP |
+        if operation {
+            let remaining = (*state).edit_operation_depth.get() - 1;
+            (*state).edit_operation_depth.set(remaining);
+            if remaining == 0 && capture_edit_change(GetParent(hwnd), state) {
+                PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
+            }
+        }
+        let update = matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL |
             WM_RBUTTONUP | WM_SETFOCUS | WM_SETTEXT | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO | EM_SETSEL)
             || (message == WM_MOUSEMOVE && wparam & 1 != 0);
-        let state = reference as *mut WindowData;
         if update && !state.is_null() && !(*state).status_pending.replace(true) {
             if PostMessageW(GetParent(hwnd), APP_REFRESH_STATUS, 0, 0) == 0 {
                 (*state).status_pending.set(false);
             }
         }
+        if update && !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() {
+            let selection = edit_selection(hwnd);
+            (*state).history_selection.set(selection);
+            if (*state).history_generation.get() != generation {
+                if let Some(tab_id) = active_tab_id(state) {
+                    HISTORIES.with(|histories| { if let Some(history) = histories.borrow_mut().get_mut(&tab_id) { history.update_after_selection(selection); } });
+                }
+            }
+        }
         result
+    }
+}
+
+unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: LPARAM) {
+    unsafe {
+        let parent = GetParent(edit);
+        let menu = CreatePopupMenu();
+        if menu.is_null() { alert(parent, "Could not open the editor menu."); return; }
+        let (can_undo, can_redo) = active_tab_id(state).map(|id| HISTORIES.with(|histories| {
+            histories.borrow().get(&id).map(|history| (history.can_undo(), history.can_redo())).unwrap_or((false, false))
+        })).unwrap_or((false, false));
+        let selection = edit_selection(edit);
+        AppendMenuW(menu, MF_STRING | if can_undo { 0 } else { MF_GRAYED }, CMD_UNDO, wide("Undo\tCtrl+Z").as_ptr());
+        AppendMenuW(menu, MF_STRING | if can_redo { 0 } else { MF_GRAYED }, CMD_REDO, wide("Redo\tCtrl+Y").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        for (command, label, requires_selection) in [(CMD_CUT, "Cut", true), (CMD_COPY, "Copy", true),
+            (CMD_PASTE, "Paste", false), (CMD_DELETE, "Delete", true), (CMD_SELECT_ALL, "Select all", false)] {
+            AppendMenuW(menu, MF_STRING | if requires_selection && selection.0 == selection.1 { MF_GRAYED } else { 0 }, command, wide(label).as_ptr());
+        }
+        let mut point = windows_sys::Win32::Foundation::POINT { x: (lparam as u16 as i16) as i32, y: ((lparam >> 16) as u16 as i16) as i32 };
+        if lparam == -1 {
+            if GetCaretPos(&mut point) == 0 || ClientToScreen(edit, &mut point) == 0 { GetCursorPos(&mut point); }
+        }
+        let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, parent, ptr::null());
+        DestroyMenu(menu);
+        if command != 0 { SendMessageW(parent, WM_COMMAND, command as usize, 0); }
     }
 }
 
@@ -240,6 +567,31 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                     SetCapture(hwnd);
                     return 0;
                 }
+            }
+            let tab_id = tab_hit(hwnd, lparam).and_then(|index| {
+                let editor = (*state).editor.borrow();
+                editor.windows().iter().find(|window| window.id == (*state).id)
+                    .and_then(|window| window.tabs.get(index)).map(|tab| tab.id.clone())
+            });
+            if let Some(tab_id) = tab_id {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                let x = (lparam as u16 as i16) as i32;
+                let y = ((lparam >> 16) as u16 as i16) as i32;
+                *(*state).tab_drag.borrow_mut() = Some(TabDrag { tab_id, x, y, dragging: false });
+                SetCapture(hwnd);
+                return result;
+            }
+        }
+        if !state.is_null() && message == WM_MOUSEMOVE {
+            let mut drag = (*state).tab_drag.borrow_mut();
+            if let Some(drag) = drag.as_mut() {
+                let x = (lparam as u16 as i16) as i32;
+                let y = ((lparam >> 16) as u16 as i16) as i32;
+                if (x - drag.x).abs() >= (GetSystemMetrics(SM_CXDRAG) / 2).max(1)
+                    || (y - drag.y).abs() >= (GetSystemMetrics(SM_CYDRAG) / 2).max(1) {
+                    drag.dragging = true;
+                }
+                if drag.dragging { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL)); return 0; }
             }
         }
         if !state.is_null() && message == WM_LBUTTONUP {
@@ -260,9 +612,30 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                 }
                 return 0;
             }
+            let drag = (*state).tab_drag.borrow_mut().take();
+            if let Some(drag) = drag {
+                if drag.dragging {
+                    ReleaseCapture();
+                    if let Some(destination) = tab_hit(hwnd, lparam) {
+                        let parent = GetParent(hwnd);
+                        if persist_edit(parent, state) {
+                            let result = (*state).editor.borrow_mut().reorder_tab(&(*state).id, &drag.tab_id, destination);
+                            match result {
+                                Ok(()) => render(parent, state),
+                                Err(error) => alert(parent, &format!("Could not reorder the tab: {error}")),
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if GetCapture() == hwnd { ReleaseCapture(); }
+                return result;
+            }
         }
         if !state.is_null() && message == WM_CAPTURECHANGED {
             *(*state).pressed_close.borrow_mut() = None;
+            *(*state).tab_drag.borrow_mut() = None;
         }
         if message == WM_ERASEBKGND && !state.is_null() && !(*state).brushes[1].is_null() {
             let mut rect = std::mem::zeroed();
@@ -272,6 +645,16 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
         }
         if message == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(tab_subclass), id); }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+unsafe fn tab_hit(hwnd: HWND, lparam: LPARAM) -> Option<usize> {
+    unsafe {
+        let x = (lparam as u16 as i16) as i32;
+        let y = ((lparam >> 16) as u16 as i16) as i32;
+        let mut hit = TCHITTESTINFO { pt: windows_sys::Win32::Foundation::POINT { x, y }, flags: 0 };
+        let index = SendMessageW(hwnd, TCM_HITTEST, 0, &mut hit as *mut _ as isize);
+        (index >= 0).then_some(index as usize)
     }
 }
 
@@ -382,11 +765,22 @@ mod title_tests {
 
     #[test]
     #[ntest::timeout(5000)]
-    fn replacement_span_respects_unicode_and_line_endings() {
-        assert_eq!(replacement_span("A🦀B", "A🐈B"), Some((1, 3, "🐈")));
-        assert_eq!(replacement_span("a\r\nb", "a\nb"), Some((1, 2, "")));
-        assert_eq!(replacement_span("same", "same!"), Some((4, 4, "!")));
-        assert_eq!(replacement_span("same", "same"), None);
+    fn status_counts_unicode_and_distinguishes_line_endings() {
+        let stats = document_stats("🦀\r\nA\nB\rC");
+        assert_eq!(stats.characters, 8);
+        assert_eq!(stats.endings, "Mixed");
+        assert_eq!(document_stats("a\r\nb").endings, "CRLF");
+        assert_eq!(document_stats("a\nb").endings, "LF");
+        assert_eq!(document_stats("a\rb").endings, "CR");
+        assert_eq!(document_stats("abc").endings, "No line endings");
+        assert_eq!(unicode_selection_count("🦀a", 0, 2), Some(1));
+        assert_eq!(unicode_selection_count("🦀a", 2, 3), Some(1));
+        assert_eq!(unicode_selection_count("🦀a", 1, 2), None);
+        assert_eq!(unicode_selection_count("🦀a", 0, 1), None);
+        assert_eq!(unicode_selection_count("abcd", 1, 3), Some(2));
+        assert_eq!(unicode_selection_count("abcd", 1, 5), None);
+        assert_eq!(unicode_column("abcd", 1, 3), Some(3));
+        assert_eq!(unicode_column("abcd", 1, 5), None);
     }
 }
 
@@ -480,6 +874,18 @@ unsafe fn run_locked() -> Result<(), String> {
         if RegisterClassW(&search_wc) == 0 {
             return Err("Could not register the tab search window.".into());
         }
+        let goto_class = wide("RustNotepadGoTo");
+        let mut goto_wc: WNDCLASSW = std::mem::zeroed();
+        goto_wc.lpfnWndProc = Some(goto_proc);
+        goto_wc.hInstance = instance;
+        goto_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+        goto_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
+        goto_wc.lpszClassName = goto_class.as_ptr();
+        if RegisterClassW(&goto_wc) == 0 { return Err("Could not register the Go To window.".into()); }
+        spelling_ui::register(instance)?;
+        let find_message = RegisterWindowMessageW(FINDMSGSTRINGW);
+        if find_message == 0 { return Err("Could not register the Find dialog message.".into()); }
+        let _ = FIND_MESSAGE.set(find_message);
         let ids: Vec<String> = editor
             .borrow()
             .windows()
@@ -530,6 +936,17 @@ unsafe fn run_locked() -> Result<(), String> {
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: VK_ADD, cmd: CMD_ZOOM_IN as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: VK_OEM_MINUS, cmd: CMD_ZOOM_OUT as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: VK_SUBTRACT, cmd: CMD_ZOOM_OUT as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'F' as u16, cmd: CMD_FIND as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'H' as u16, cmd: CMD_REPLACE as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'G' as u16, cmd: CMD_GOTO as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'P' as u16, cmd: CMD_PRINT as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Z' as u16, cmd: CMD_UNDO as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Y' as u16, cmd: CMD_REDO as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Z' as u16, cmd: CMD_REDO as u16 },
+            ACCEL { fVirt: FVIRTKEY, key: 0x72, cmd: CMD_FIND_NEXT as u16 },
+            ACCEL { fVirt: FVIRTKEY | FSHIFT, key: 0x72, cmd: CMD_FIND_PREVIOUS as u16 },
+            ACCEL { fVirt: FVIRTKEY, key: 0x74, cmd: CMD_INSERT_DATETIME as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'0' as u16, cmd: CMD_ZOOM_RESET as u16 },
         ];
         let accelerator = CreateAcceleratorTableW(shortcuts.as_mut_ptr(), shortcuts.len() as i32);
         if accelerator.is_null() {
@@ -546,9 +963,24 @@ unsafe fn run_locked() -> Result<(), String> {
             }
             let root = GetAncestor(message.hwnd, GA_ROOT);
             if !root.is_null() {
+                let owner = GetWindow(root, GW_OWNER);
+                if !owner.is_null() {
+                    let mut owner_class = [0u16; 64];
+                    let owner_length = GetClassNameW(owner, owner_class.as_mut_ptr(), owner_class.len() as i32);
+                    if owner_length > 0 && String::from_utf16_lossy(&owner_class[..owner_length as usize]) == "RustNotepadWindow" {
+                        let owner_state = data(owner);
+                        if !owner_state.is_null() && (*owner_state).find.as_ref().is_some_and(|find| find.hwnd == root) {
+                            if IsDialogMessageW(root, &message) == 0 {
+                                TranslateMessage(&message);
+                                DispatchMessageW(&message);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut class = [0u16; 64];
                 let length = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
-                if length > 0 && String::from_utf16_lossy(&class[..length as usize]) == "RustNotepadTabSearch" {
+                if length > 0 && matches!(String::from_utf16_lossy(&class[..length as usize]).as_str(), "RustNotepadTabSearch" | "RustNotepadGoTo" | "RustNotepadSpelling") {
                     if IsDialogMessageW(root, &message) == 0 {
                         TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -587,13 +1019,27 @@ unsafe fn create_window(editor: SharedEditor, id: String) -> Result<(), String> 
         tabs: ptr::null_mut(),
         status: ptr::null_mut(),
         font: ptr::null_mut(),
+        status_font: ptr::null_mut(),
         theme,
         brushes: [ptr::null_mut(); 5],
         tooltip_text: Vec::new(),
         pressed_close: RefCell::new(None),
+        tab_drag: RefCell::new(None),
         status_pending: Cell::new(false),
         loading: Cell::new(true),
         display_safe: Cell::new(true),
+        find: None,
+        document_stats: Cell::new(DocumentStats { characters: 0, endings: "No line endings" }),
+        goto: ptr::null_mut(),
+        spelling: ptr::null_mut(),
+        history_text: RefCell::new(String::new()),
+        history_replaying: Cell::new(false),
+        history_selection: Cell::new((0, 0)),
+        history_error: RefCell::new(None),
+        history_generation: Cell::new(0),
+        pending_high_surrogate: Cell::new(None),
+        unicode_batch: Cell::new(false),
+        edit_operation_depth: Cell::new(0),
     });
     let raw = Box::into_raw(data);
     unsafe {
@@ -661,6 +1107,8 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             CMD_SAVE_AS,
             wide("Save as\tCtrl+Shift+S").as_ptr(),
         );
+        AppendMenuW(file, MF_STRING, CMD_PAGE_SETUP, wide("Page setup…").as_ptr());
+        AppendMenuW(file, MF_STRING, CMD_PRINT, wide("Print…\tCtrl+P").as_ptr());
         AppendMenuW(file, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(
             file,
@@ -719,9 +1167,11 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(theme_menu, MF_STRING, CMD_THEME_GRAY, wide("Gray").as_ptr());
         AppendMenuW(settings, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(settings, MF_POPUP, theme_menu as usize, wide("Theme").as_ptr());
+        AppendMenuW(settings, MF_STRING, CMD_FONT, wide("Font…").as_ptr());
         AppendMenuW(menu, MF_POPUP, settings as usize, wide("Settings").as_ptr());
         let edit_menu = CreatePopupMenu();
         AppendMenuW(edit_menu, MF_STRING, CMD_UNDO, wide("Undo\tCtrl+Z").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_REDO, wide("Redo\tCtrl+Y").as_ptr());
         AppendMenuW(edit_menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(edit_menu, MF_STRING, CMD_CUT, wide("Cut\tCtrl+X").as_ptr());
         AppendMenuW(edit_menu, MF_STRING, CMD_COPY, wide("Copy\tCtrl+C").as_ptr());
@@ -729,6 +1179,20 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(edit_menu, MF_STRING, CMD_DELETE, wide("Delete\tDel").as_ptr());
         AppendMenuW(edit_menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(edit_menu, MF_STRING, CMD_SELECT_ALL, wide("Select all\tCtrl+A").as_ptr());
+        AppendMenuW(edit_menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(edit_menu, MF_STRING, CMD_FIND, wide("Find…\tCtrl+F").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_FIND_NEXT, wide("Find next\tF3").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_FIND_PREVIOUS, wide("Find previous\tShift+F3").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_REPLACE, wide("Replace…\tCtrl+H").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_GOTO, wide("Go to line…\tCtrl+G").as_ptr());
+        AppendMenuW(edit_menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(edit_menu, MF_STRING, CMD_INSERT_DATETIME, wide("Time/date\tF5").as_ptr());
+        AppendMenuW(edit_menu, MF_STRING, CMD_SPELLING, wide("Check spelling…").as_ptr());
+        let line_endings = CreatePopupMenu();
+        AppendMenuW(line_endings, MF_STRING, CMD_EOL_CRLF, wide("Windows (CRLF)").as_ptr());
+        AppendMenuW(line_endings, MF_STRING, CMD_EOL_LF, wide("Unix (LF)").as_ptr());
+        AppendMenuW(line_endings, MF_STRING, CMD_EOL_CR, wide("Classic Mac (CR)").as_ptr());
+        AppendMenuW(edit_menu, MF_POPUP, line_endings as usize, wide("Convert line endings").as_ptr());
         InsertMenuW(menu, 1, MF_BYPOSITION | MF_POPUP, edit_menu as usize, wide("Edit").as_ptr());
         let view_menu = CreatePopupMenu();
         AppendMenuW(view_menu, MF_STRING, CMD_VIEW_ALL_TABS, wide("View All Tabs…").as_ptr());
@@ -738,6 +1202,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(view_menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_IN, wide("Zoom in\tCtrl++").as_ptr());
         AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_OUT, wide("Zoom out\tCtrl+-").as_ptr());
+        AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_RESET, wide("Restore default zoom\tCtrl+0").as_ptr());
         AppendMenuW(menu, MF_POPUP, view_menu as usize, wide("View").as_ptr());
         SetMenu(hwnd, menu);
         (*state).tabs = CreateWindowExW(
@@ -780,7 +1245,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             ptr::null(),
         );
         (*state).status = CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(),
-            WS_CHILD | WS_VISIBLE | SS_RIGHT as u32 | SS_CENTERIMAGE as u32,
+            WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE as u32,
             0, 0, 100, 24, hwnd, STATUS_ID as _, instance, ptr::null());
         if (*state).edit.is_null() || (*state).tabs.is_null() || (*state).status.is_null() {
             return false;
@@ -799,15 +1264,16 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         }
         SendMessageW((*state).tabs, TCM_SETITEMSIZE, 0, ((27usize << 16) | 240) as isize);
         SetWindowTheme((*state).tabs, wide("").as_ptr(), wide("").as_ptr());
-        (*state).font = CreateFontW(-16, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+        (*state).status_font = CreateFontW(-16, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
             DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32,
             (FIXED_PITCH | FF_MODERN) as u32, wide("Consolas").as_ptr());
-        if (*state).font.is_null() {
-            alert(hwnd, "Could not create the editor font.");
+        if (*state).status_font.is_null() {
+            alert(hwnd, "Could not create the status font.");
             return false;
         }
-        SendMessageW((*state).edit, WM_SETFONT, (*state).font as usize, 1);
-        SendMessageW((*state).status, WM_SETFONT, (*state).font as usize, 1);
+        let font = (*state).editor.borrow().font().clone();
+        if let Err(error) = apply_editor_font(hwnd, state, &font) { alert(hwnd, &error); return false; }
+        SendMessageW((*state).status, WM_SETFONT, (*state).status_font as usize, 1);
         SendMessageW((*state).edit, EM_SETLIMITTEXT, 0, 0);
         let end_of_line_styles = (ES_EX_ALLOWEOL_CR | ES_EX_ALLOWEOL_LF | ES_EX_ZOOMABLE) as usize;
         SendMessageW(
@@ -852,6 +1318,12 @@ unsafe fn layout(hwnd: HWND, state: *mut WindowData) {
     }
 }
 unsafe fn render(hwnd: HWND, state: *mut WindowData) {
+    unsafe {
+        if (*state).pending_high_surrogate.take().is_some() {
+            *(*state).history_error.borrow_mut() = Some("An incomplete Unicode character was not inserted before the tab changed.".into());
+            PostMessageW(hwnd, APP_HISTORY_ERROR, 0, 0);
+        }
+    }
     let (titles, active, text, selection_start, selection_end) = unsafe {
         let editor = (*state).editor.borrow();
         let window = editor
@@ -874,6 +1346,7 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
     };
 
     unsafe {
+        (*state).document_stats.set(document_stats(&text));
         let was_loading = (*state).loading.replace(true);
         SendMessageW((*state).tabs, WM_SETREDRAW, 0, 0);
         SendMessageW((*state).tabs, TCM_DELETEALLITEMS, 0, 0);
@@ -908,6 +1381,8 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
                 selection_start as usize,
                 selection_end as isize,
             );
+            *(*state).history_text.borrow_mut() = text.clone();
+            (*state).history_selection.set(edit_selection((*state).edit));
         }
         (*state).display_safe.set(exact);
         SendMessageW((*state).edit, EM_SETREADONLY, (!exact) as usize, 0);
@@ -939,20 +1414,51 @@ unsafe fn update_status(state: *mut WindowData) {
         SendMessageW((*state).edit, EM_GETSEL, &mut start as *mut _ as usize, &mut end as *mut _ as isize);
         let line = SendMessageW((*state).edit, EM_FILELINEFROMCHAR, start as usize, 0);
         let first = if line >= 0 { SendMessageW((*state).edit, EM_FILELINEINDEX, line as usize, 0) } else { -1 };
-        let text = if line >= 0 && first >= 0 && first <= start as isize {
-            let column = {
+        let (column, selected, encoding) = {
                 let editor = (*state).editor.borrow();
-                editor.windows().iter().find(|window| window.id == (*state).id)
-                    .and_then(|window| unicode_column(&window.tabs[window.active_tab].text, first as usize, start as usize))
-            }.unwrap_or(start as usize - first as usize + 1);
-            format!("Ln {}, Col {}    ", line + 1, column)
-        } else { "Ln —, Col —    ".into() };
+                editor.windows().iter().find(|window| window.id == (*state).id).map(|window| {
+                    let tab = &window.tabs[window.active_tab];
+                    let column = if line >= 0 && first >= 0 && first <= start as isize {
+                        unicode_column(&tab.text, first as usize, start as usize)
+                    } else { None };
+                    (column, unicode_selection_count(&tab.text, start as usize, end as usize), match tab.encoding { Encoding::Utf8 => "UTF-8", Encoding::Utf8Bom => "UTF-8 BOM", Encoding::Utf16Le => "UTF-16 LE", Encoding::Utf16Be => "UTF-16 BE" })
+                }).unwrap_or((None, None, "Unknown encoding"))
+        };
+        let caret = if line >= 0 && first >= 0 && first <= start as isize {
+            format!("Ln {}, Col {}", line + 1, column.unwrap_or(start as usize - first as usize + 1))
+        } else { "Ln —, Col —".into() };
+        let mut numerator = 0u32;
+        let mut denominator = 0u32;
+        let zoom = if SendMessageW((*state).edit, EM_GETZOOM, &mut numerator as *mut _ as usize, &mut denominator as *mut _ as isize) != 0 && denominator != 0 {
+            format!("{}%", u64::from(numerator) * 100 / u64::from(denominator))
+        } else { "—%".into() };
+        let stats = (*state).document_stats.get();
+        let characters = match selected { Some(count) if count > 0 => format!("{} chars ({} selected)", stats.characters, count), _ => format!("{} chars", stats.characters) };
+        let text = format!("{}    |    {}    |    {}    |    {}    |    {}    ", caret, characters, stats.endings, encoding, zoom);
         SetWindowTextW((*state).status, wide(&text).as_ptr());
     }
 }
 
+fn unicode_selection_count(text: &str, start: usize, end: usize) -> Option<usize> {
+    if start > end { return None; }
+    if text.is_ascii() { return (end <= text.len()).then_some(end - start); }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let mut in_selection = start == 0;
+    for ch in text.chars() {
+        if offset == start { in_selection = true; }
+        if offset == end { return in_selection.then_some(count); }
+        if offset > start && !in_selection || offset > end { return None; }
+        if in_selection { count += 1; }
+        offset += ch.len_utf16();
+    }
+    if offset == start { in_selection = true; }
+    (offset == end && in_selection).then_some(count)
+}
+
 fn unicode_column(text: &str, line_start: usize, caret: usize) -> Option<usize> {
     if line_start > caret { return None; }
+    if text.is_ascii() { return (caret <= text.len()).then_some(caret - line_start + 1); }
     let mut offset = 0usize;
     let mut count = 0usize;
     let mut on_line = line_start == 0;
@@ -967,24 +1473,6 @@ fn unicode_column(text: &str, line_start: usize, caret: usize) -> Option<usize> 
     (offset == caret && on_line).then_some(count + 1)
 }
 
-fn replacement_span<'a>(before: &str, after: &'a str) -> Option<(usize, usize, &'a str)> {
-    if before == after { return None; }
-    let mut prefix = 0;
-    for (left, right) in before.chars().zip(after.chars()) {
-        if left != right { break; }
-        prefix += left.len_utf8();
-    }
-    let mut before_end = before.len();
-    let mut after_end = after.len();
-    while before_end > prefix && after_end > prefix {
-        let left = before[..before_end].chars().next_back()?;
-        let right = after[..after_end].chars().next_back()?;
-        if left != right { break; }
-        before_end -= left.len_utf8();
-        after_end -= right.len_utf8();
-    }
-    Some((before[..prefix].encode_utf16().count(), before[..before_end].encode_utf16().count(), &after[prefix..after_end]))
-}
 unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
     unsafe {
         if !(*state).display_safe.get() {
@@ -1015,6 +1503,7 @@ unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
             &mut start as *mut _ as usize,
             &mut end as *mut _ as isize,
         );
+        let updated_stats = (!unchanged).then(|| document_stats(&text));
         let result = if unchanged {
             (*state)
                 .editor
@@ -1034,7 +1523,9 @@ unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
             return false;
         }
         if !unchanged {
+            if let Some(stats) = updated_stats { (*state).document_stats.set(stats); }
             refresh_active_title(hwnd, state);
+            update_status(state);
         }
         true
     }
@@ -1118,39 +1609,8 @@ unsafe fn set_word_wrap(hwnd: HWND, state: *mut WindowData, enabled: bool) -> Re
         }
         let was_loading = (*state).loading.replace(true);
         let result = (|| -> Result<(), String> {
-            let prior = if SendMessageW(old, EM_CANUNDO, 0, 0) != 0 {
-                if SendMessageW(old, EM_UNDO, 0, 0) == 0 { return Err("Could not inspect the current undo operation.".into()); }
-                let prior = read_edit(old).map_err(str::to_owned);
-                let redone = SendMessageW(old, EM_UNDO, 0, 0) != 0;
-                let restored = read_edit(old).ok().as_deref() == Some(current.as_str());
-                if !redone || !restored {
-                    if SetWindowTextW(old, wide(&current).as_ptr()) == 0 || read_edit(old).ok().as_deref() != Some(current.as_str()) {
-                        (*state).display_safe.set(false);
-                        SendMessageW(old, EM_SETREADONLY, 1, 0);
-                        return Err("The editor could not be restored. The saved session text remains available; keep this window open.".into());
-                    }
-                    restore_view(old, selection, first_character);
-                    return Err("Could not restore the editor after inspecting undo. The text was retained, but undo history may have been cleared.".into());
-                }
-                restore_view(old, selection, first_character);
-                Some(prior?)
-            } else { None };
-            let initial = prior.as_deref().unwrap_or(&current);
-            if SetWindowTextW(candidate.0, wide(initial).as_ptr()) == 0 || read_edit(candidate.0).ok().as_deref() != Some(initial) {
+            if SetWindowTextW(candidate.0, wide(&current).as_ptr()) == 0 || read_edit(candidate.0).ok().as_deref() != Some(current.as_str()) {
                 return Err("The new editor could not display the original text exactly.".into());
-            }
-            if let Some(prior) = prior {
-                let (start, end, replacement) = replacement_span(&prior, &current)
-                    .ok_or("The current undo operation cannot be transferred safely.")?;
-                SendMessageW(candidate.0, EM_SETSEL, start, end as isize);
-                SendMessageW(candidate.0, EM_REPLACESEL, 1, wide(replacement).as_ptr() as isize);
-                if read_edit(candidate.0).ok().as_deref() != Some(current.as_str()) || SendMessageW(candidate.0, EM_CANUNDO, 0, 0) == 0 {
-                    return Err("The current edit and undo operation could not be preserved exactly.".into());
-                }
-                if SendMessageW(candidate.0, EM_UNDO, 0, 0) == 0 || read_edit(candidate.0).ok().as_deref() != Some(prior.as_str())
-                    || SendMessageW(candidate.0, EM_UNDO, 0, 0) == 0 || read_edit(candidate.0).ok().as_deref() != Some(current.as_str()) {
-                    return Err("The current undo operation could not be verified in the new editor.".into());
-                }
             }
             SendMessageW(candidate.0, EM_SETSEL, selection.0 as usize, selection.1 as isize);
             if edit_selection(candidate.0) != selection { return Err("Could not preserve the selection.".into()); }
@@ -1162,12 +1622,285 @@ unsafe fn set_word_wrap(hwnd: HWND, state: *mut WindowData, enabled: bool) -> Re
             layout(hwnd, state);
             ShowWindow(new_edit, SW_SHOWNA);
             restore_view(new_edit, selection, first_character);
+            (*state).history_selection.set(edit_selection(new_edit));
             SetFocus(new_edit);
             Ok(())
         })();
         (*state).loading.set(was_loading);
         update_status(state);
         result
+    }
+}
+
+unsafe fn open_find_dialog(hwnd: HWND, state: *mut WindowData, replacing: bool) -> Result<(), String> {
+    unsafe {
+        if !(*state).display_safe.get() { return Err("This tab cannot be searched safely.".into()); }
+        if (*state).find.is_none() {
+            (*state).find = Some(Box::new(FindDialog {
+                params: std::mem::zeroed(), search: [0; 4096], replacement: [0; 4096],
+                hwnd: ptr::null_mut(), replacing,
+            }));
+        }
+        let find = (*state).find.as_mut().unwrap().as_mut() as *mut FindDialog;
+        if !(*find).hwnd.is_null() {
+            if (*find).replacing == replacing {
+                SetForegroundWindow((*find).hwnd);
+                return Ok(());
+            }
+            if DestroyWindow((*find).hwnd) == 0 { return Err("Could not close the existing search dialog.".into()); }
+        }
+        let previous_flags = (*find).params.Flags;
+        (*find).params = std::mem::zeroed();
+        (*find).params.lStructSize = std::mem::size_of::<FINDREPLACEW>() as u32;
+        (*find).params.hwndOwner = hwnd;
+        (*find).params.lpstrFindWhat = (*find).search.as_mut_ptr();
+        (*find).params.lpstrReplaceWith = (*find).replacement.as_mut_ptr();
+        (*find).params.wFindWhatLen = (*find).search.len() as u16;
+        (*find).params.wReplaceWithLen = (*find).replacement.len() as u16;
+        (*find).params.Flags = FR_HIDEWHOLEWORD | FR_SHOWWRAPAROUND
+            | if previous_flags == 0 { FR_DOWN | FR_WRAPAROUND } else { previous_flags & (FR_DOWN | FR_MATCHCASE | FR_WRAPAROUND) };
+        (*find).replacing = replacing;
+        let dialog = if replacing { ReplaceTextW(&mut (*find).params) } else { FindTextW(&mut (*find).params) };
+        if dialog.is_null() { return Err(format!("Could not open the search dialog (Windows error {}).", CommDlgExtendedError())); }
+        (*find).hwnd = dialog;
+        Ok(())
+    }
+}
+
+unsafe fn handle_find_dialog(hwnd: HWND, state: *mut WindowData, params: *const FINDREPLACEW) {
+    unsafe {
+        let flags = (*params).Flags;
+        if flags & FR_DIALOGTERM != 0 {
+            if let Some(find) = (*state).find.as_mut() { find.hwnd = ptr::null_mut(); }
+            return;
+        }
+        let action = flags & (FR_FINDNEXT | FR_REPLACE | FR_REPLACEALL);
+        if action != 0 {
+            if let Err(error) = find_action(hwnd, state, action, flags & FR_DOWN != 0) {
+                alert(hwnd, &error);
+            }
+        }
+    }
+}
+
+unsafe fn replace_verified(hwnd: HWND, state: *mut WindowData, selection: (usize, usize), replacement: &str, expected: &str, original: &str) -> Result<(), String> {
+    unsafe {
+        let edit = (*state).edit;
+        let before_selection = edit_selection(edit);
+        (*state).history_replaying.set(true);
+        SendMessageW(edit, EM_SETSEL, selection.0, selection.1 as isize);
+        SendMessageW(edit, EM_REPLACESEL, 1, wide(replacement).as_ptr() as isize);
+        if read_edit(edit).ok().as_deref() != Some(expected) {
+            if read_edit(edit).ok().as_deref() != Some(original) { SendMessageW(edit, EM_UNDO, 0, 0); }
+            if read_edit(edit).ok().as_deref() != Some(original) {
+                (*state).display_safe.set(false);
+                SendMessageW(edit, EM_SETREADONLY, 1, 0);
+                (*state).history_replaying.set(false);
+                return Err("The editor could not be restored after replacement. The prior session text remains available; keep this window open.".into());
+            }
+            SendMessageW(edit, EM_SETSEL, before_selection.0 as usize, before_selection.1 as isize);
+            (*state).history_selection.set(before_selection);
+            (*state).history_replaying.set(false);
+            return Err("The replacement could not be applied exactly; the original text was retained.".into());
+        }
+        let after_selection = edit_selection(edit);
+        record_history(hwnd, state, original, expected, before_selection, after_selection);
+        *(*state).history_text.borrow_mut() = expected.to_owned();
+        (*state).history_selection.set(after_selection);
+        (*state).history_replaying.set(false);
+        if !persist_edit(hwnd, state) { return Err("The replacement could not be saved in the NR session.".into()); }
+        Ok(())
+    }
+}
+
+unsafe fn insert_datetime(hwnd: HWND, state: *mut WindowData) -> Result<(), String> {
+    unsafe {
+        if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
+        let timestamp = datetime::local_datetime().map_err(str::to_owned)?;
+        let original = read_edit((*state).edit).map_err(str::to_owned)?;
+        let source: Vec<u16> = original.encode_utf16().collect();
+        let selected = edit_selection((*state).edit);
+        let selected = (selected.0 as usize, selected.1 as usize);
+        if selected.0 > selected.1 || selected.1 > source.len() { return Err("The editor selection is invalid.".into()); }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&source[..selected.0]);
+        expected.extend(timestamp.encode_utf16());
+        expected.extend_from_slice(&source[selected.1..]);
+        let expected = String::from_utf16(&expected).map_err(|_| "The selection splits a Unicode character.")?;
+        replace_verified(hwnd, state, selected, &timestamp, &expected, &original)
+    }
+}
+
+unsafe fn change_line_endings(hwnd: HWND, state: *mut WindowData, ending: LineEnding) -> Result<(), String> {
+    unsafe {
+        if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
+        let original = read_edit((*state).edit).map_err(str::to_owned)?;
+        let converted = text_file::convert_line_endings(&original, ending);
+        if converted == original { return Ok(()); }
+        let source: Vec<u16> = original.encode_utf16().collect();
+        let selection = edit_selection((*state).edit);
+        let map_offset = |offset: u32| -> Result<usize, String> {
+            let prefix = source.get(..offset as usize).ok_or("The editor selection is invalid.")?;
+            let prefix = String::from_utf16(prefix).map_err(|_| "The selection splits a Unicode character.")?;
+            Ok(text_file::convert_line_endings(&prefix, ending).encode_utf16().count())
+        };
+        let mapped = (map_offset(selection.0)?, map_offset(selection.1)?);
+        replace_verified(hwnd, state, (0, source.len()), &converted, &converted, &original)?;
+        SendMessageW((*state).edit, EM_SETSEL, mapped.0, mapped.1 as isize);
+        SendMessageW((*state).edit, EM_SCROLLCARET, 0, 0);
+        update_history_selection(state);
+        if !persist_edit(hwnd, state) { return Err("The converted selection could not be saved in the NR session.".into()); }
+        Ok(())
+    }
+}
+
+unsafe fn find_action(hwnd: HWND, state: *mut WindowData, action: u32, down: bool) -> Result<(), String> {
+    unsafe {
+        if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab could not be searched safely.".into()); }
+        let find = (*state).find.as_ref().ok_or("Enter text to search for first.")?;
+        let read_buffer = |buffer: &[u16]| -> Result<String, String> {
+            let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
+            String::from_utf16(&buffer[..end]).map_err(|_| "The search text is not valid UTF-16.".into())
+        };
+        let needle = read_buffer(&find.search)?;
+        let replacement = read_buffer(&find.replacement)?;
+        if needle.is_empty() { return Err("Enter text to search for first.".into()); }
+        let match_case = find.params.Flags & FR_MATCHCASE != 0;
+        let wrap = find.params.Flags & FR_WRAPAROUND != 0;
+        let edit = (*state).edit;
+        let text = read_edit(edit).map_err(str::to_owned)?;
+        let found = document_search::matches(&text, &needle, match_case).map_err(str::to_owned)?;
+        let (start, end) = edit_selection(edit);
+        let selected = (start as usize, end as usize);
+        if action & FR_REPLACEALL != 0 {
+            let source: Vec<u16> = text.encode_utf16().collect();
+            let replacement_units: Vec<u16> = replacement.encode_utf16().collect();
+            let mut result = Vec::new();
+            let mut cursor = 0;
+            let mut count = 0;
+            for item in found.iter().copied() {
+                if item.start < cursor { continue; }
+                result.extend_from_slice(&source[cursor..item.start]);
+                result.extend_from_slice(&replacement_units);
+                cursor = item.end;
+                count += 1;
+            }
+            if count == 0 { return Err("No matches were found.".into()); }
+            result.extend_from_slice(&source[cursor..]);
+            let result = String::from_utf16(&result).map_err(|_| "Replacement would create invalid text.")?;
+            return replace_verified(hwnd, state, (0, source.len()), &result, &result, &text);
+        }
+        if action & FR_REPLACE != 0 && found.iter().any(|item| (item.start, item.end) == selected) {
+            let source: Vec<u16> = text.encode_utf16().collect();
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&source[..selected.0]);
+            expected.extend(replacement.encode_utf16());
+            expected.extend_from_slice(&source[selected.1..]);
+            let expected = String::from_utf16(&expected).map_err(|_| "Replacement would create invalid text.")?;
+            replace_verified(hwnd, state, selected, &replacement, &expected, &text)?;
+            let refreshed = document_search::matches(&expected, &needle, match_case).map_err(str::to_owned)?;
+            let current = edit_selection(edit);
+            if let Some(item) = document_search::next(&refreshed, (current.0 as usize, current.1 as usize), down, wrap) {
+                SendMessageW(edit, EM_SETSEL, item.start, item.end as isize);
+                SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+                if expected != text { update_history_selection(state); }
+            }
+            return Ok(());
+        }
+        let item = document_search::next(&found, selected, down, wrap).ok_or("No further matches were found.")?;
+        SendMessageW(edit, EM_SETSEL, item.start, item.end as isize);
+        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+        Ok(())
+    }
+}
+
+unsafe fn open_goto(owner: HWND, state: *mut WindowData) -> Result<(), String> {
+    unsafe {
+        if !(*state).display_safe.get() { return Err("This tab cannot be navigated safely.".into()); }
+        if !(*state).goto.is_null() {
+            SetForegroundWindow((*state).goto);
+            return Ok(());
+        }
+        let mut bounds = std::mem::zeroed();
+        if GetWindowRect(owner, &mut bounds) == 0 { return Err("Could not locate the editor window.".into()); }
+        let x = bounds.left + ((bounds.right - bounds.left - 340) / 2).max(0);
+        let y = bounds.top + ((bounds.bottom - bounds.top - 150) / 2).max(0);
+        let dialog = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            wide("RustNotepadGoTo").as_ptr(), wide("Go to line").as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_POPUP, x, y, 340, 150,
+            owner, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+        if dialog.is_null() { return Err("Could not open Go to line.".into()); }
+        (*state).goto = dialog;
+        ShowWindow(dialog, SW_SHOW);
+        let input = GetDlgItem(dialog, GOTO_EDIT_ID as i32);
+        SetFocus(input);
+        SendMessageW(input, EM_SETSEL, 0, -1);
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn goto_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                let owner = GetWindow(hwnd, GW_OWNER);
+                let state = data(owner);
+                if state.is_null() { return -1; }
+                let instance = GetModuleHandleW(ptr::null());
+                let label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Line number:").as_ptr(),
+                    WS_CHILD | WS_VISIBLE, 16, 14, 280, 20, hwnd, ptr::null_mut(), instance, ptr::null());
+                let input = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), ptr::null(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+                    16, 37, 290, 25, hwnd, GOTO_EDIT_ID as _, instance, ptr::null());
+                let go = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Go to").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                    130, 75, 84, 27, hwnd, IDOK as _, instance, ptr::null());
+                let cancel = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Cancel").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP, 222, 75, 84, 27, hwnd, IDCANCEL as _, instance, ptr::null());
+                if [label, input, go, cancel].iter().any(|item| item.is_null()) { return -1; }
+                let font = GetStockObject(DEFAULT_GUI_FONT);
+                for control in [label, input, go, cancel] { SendMessageW(control, WM_SETFONT, font as usize, 1); }
+                let selection = edit_selection((*state).edit);
+                let line = SendMessageW((*state).edit, EM_FILELINEFROMCHAR, selection.0 as usize, 0);
+                if line >= 0 { SetWindowTextW(input, wide(&(line + 1).to_string()).as_ptr()); }
+                return 0;
+            }
+            WM_COMMAND => match wparam & 0xffff {
+                value if value == IDOK as usize => {
+                    let owner = GetWindow(hwnd, GW_OWNER);
+                    let state = data(owner);
+                    if state.is_null() || !(*state).display_safe.get() { return 0; }
+                    let input = GetDlgItem(hwnd, GOTO_EDIT_ID as i32);
+                    let length = GetWindowTextLengthW(input);
+                    if !(1..=10).contains(&length) { alert(hwnd, "Enter a valid line number."); return 0; }
+                    let mut buffer = vec![0u16; length as usize + 1];
+                    if GetWindowTextW(input, buffer.as_mut_ptr(), buffer.len() as i32) != length { alert(hwnd, "Could not read the line number."); return 0; }
+                    let number = String::from_utf16(&buffer[..length as usize]).ok().and_then(|value| value.parse::<u32>().ok());
+                    let Some(number) = number.filter(|value| *value > 0 && *value <= i32::MAX as u32) else { alert(hwnd, "Enter a valid line number."); return 0; };
+                    let target = SendMessageW((*state).edit, EM_FILELINEINDEX, (number - 1) as usize, 0) as i32;
+                    if target < 0 { alert(hwnd, "The document does not contain that line."); return 0; }
+                    SendMessageW((*state).edit, EM_SETSEL, target as usize, target as isize);
+                    SendMessageW((*state).edit, EM_SCROLLCARET, 0, 0);
+                    let edit = (*state).edit;
+                    DestroyWindow(hwnd);
+                    SetForegroundWindow(owner);
+                    SetFocus(edit);
+                    return 0;
+                }
+                value if value == IDCANCEL as usize => { DestroyWindow(hwnd); return 0; }
+                _ => {}
+            },
+            WM_CLOSE => { DestroyWindow(hwnd); return 0; }
+            WM_NCDESTROY => {
+                let owner = GetWindow(hwnd, GW_OWNER);
+                if !owner.is_null() {
+                    let state = data(owner);
+                    if !state.is_null() && (*state).goto == hwnd { (*state).goto = ptr::null_mut(); }
+                }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -1203,6 +1936,7 @@ unsafe fn close_tab_request(hwnd: HWND, state: *mut WindowData, tab_id: &str) {
         };
         let Some((index, was_active, last)) = details else { return; };
         let result = (*state).editor.borrow_mut().close_tab(&(*state).id, tab_id, discard);
+        if result.is_ok() { HISTORIES.with(|histories| { histories.borrow_mut().remove(tab_id); }); }
         match result {
             Ok(()) if last => { DestroyWindow(hwnd); }
             Ok(()) if !was_active => {
@@ -1239,6 +1973,10 @@ unsafe extern "system" fn window_proc(
         let state = data(hwnd);
         if state.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if FIND_MESSAGE.get().copied() == Some(msg) && lparam != 0 {
+            handle_find_dialog(hwnd, state, lparam as *const FINDREPLACEW);
+            return 0;
         }
         match msg {
             WM_CREATE => {
@@ -1293,9 +2031,19 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             APP_STATUS_CHANGED => { layout(hwnd, state); update_status(state); return 0; }
+            APP_FONT_CHANGED => {
+                let font = (*state).editor.borrow().font().clone();
+                if let Err(error) = apply_editor_font(hwnd, state, &font) { alert(hwnd, &error); }
+                return 0;
+            }
             APP_REFRESH_STATUS => {
                 (*state).status_pending.set(false);
                 update_status(state);
+                return 0;
+            }
+            APP_HISTORY_ERROR => {
+                let error = (*state).history_error.borrow_mut().take();
+                if let Some(error) = error { alert(hwnd, &error); }
                 return 0;
             }
             WM_INITMENUPOPUP => {
@@ -1364,7 +2112,10 @@ unsafe extern "system" fn window_proc(
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
                 if id == EDIT_ID && code == EN_CHANGE as usize {
-                    if !(*state).loading.get() {
+                    if !(*state).loading.get() && !(*state).unicode_batch.get() && (*state).edit_operation_depth.get() == 0 {
+                        if !(*state).history_replaying.get() {
+                            capture_edit_change(hwnd, state);
+                        }
                         PostMessageW(hwnd, APP_SAVE_EDIT, 0, 0);
                     }
                 } else if (CMD_UNDO..=CMD_SELECT_ALL).contains(&id) {
@@ -1379,6 +2130,45 @@ unsafe extern "system" fn window_proc(
                         _ => unreachable!(),
                     }
                     SetFocus(edit);
+                } else if id == CMD_FIND || id == CMD_REPLACE {
+                    if let Err(error) = open_find_dialog(hwnd, state, id == CMD_REPLACE) {
+                        alert(hwnd, &error);
+                    }
+                } else if id == CMD_REDO {
+                    if let Err(error) = history_action(hwnd, state, true) { alert(hwnd, &error); }
+                    SetFocus((*state).edit);
+                } else if id == CMD_FIND_NEXT || id == CMD_FIND_PREVIOUS {
+                    if (*state).find.is_some() {
+                        if let Err(error) = find_action(hwnd, state, FR_FINDNEXT, id == CMD_FIND_NEXT) {
+                            alert(hwnd, &error);
+                        }
+                    } else if let Err(error) = open_find_dialog(hwnd, state, false) {
+                        alert(hwnd, &error);
+                    }
+                } else if id == CMD_INSERT_DATETIME {
+                    if let Err(error) = insert_datetime(hwnd, state) { alert(hwnd, &error); }
+                    SetFocus((*state).edit);
+                } else if id == CMD_GOTO {
+                    if let Err(error) = open_goto(hwnd, state) { alert(hwnd, &error); }
+                } else if id == CMD_SPELLING {
+                    if let Err(error) = spelling_ui::open(hwnd, state) { alert(hwnd, &error); }
+                } else if (CMD_EOL_CRLF..=CMD_EOL_CR).contains(&id) {
+                    let ending = match id { CMD_EOL_CRLF => LineEnding::CrLf, CMD_EOL_LF => LineEnding::Lf, _ => LineEnding::Cr };
+                    if let Err(error) = change_line_endings(hwnd, state, ending) { alert(hwnd, &error); }
+                    SetFocus((*state).edit);
+                } else if id == CMD_PAGE_SETUP {
+                    if let Err(error) = printing::page_setup(hwnd) { alert(hwnd, &error); }
+                } else if id == CMD_PRINT {
+                    if (*state).display_safe.get() && persist_edit(hwnd, state) {
+                        let (title, text, font) = {
+                            let editor = (*state).editor.borrow();
+                            let window = editor.windows().iter().find(|window| window.id == (*state).id).expect("existing window");
+                            let tab = &window.tabs[window.active_tab];
+                            (tab_title(tab), tab.text.clone(), editor.font().clone())
+                        };
+                        let selection = edit_selection((*state).edit);
+                        if let Err(error) = printing::print(hwnd, &text, selection, &title, &font) { alert(hwnd, &error); }
+                    }
                 } else if id == CMD_VIEW_ALL_TABS {
                     if persist_edit(hwnd, state) {
                         if let Err(error) = open_tab_search(hwnd, (*state).editor.clone()) {
@@ -1403,6 +2193,8 @@ unsafe extern "system" fn window_proc(
                         Ok(()) => { EnumThreadWindows(GetCurrentThreadId(), Some(notify_status_visibility), 0); }
                         Err(error) => alert(hwnd, &format!("Could not save the status bar setting: {error}")),
                     }
+                } else if id == CMD_FONT {
+                    if let Err(error) = choose_editor_font(hwnd, state) { alert(hwnd, &error); }
                 } else if (CMD_THEME_LIGHT..=CMD_THEME_GRAY).contains(&id) {
                     let theme = match id { CMD_THEME_LIGHT => Theme::Light, CMD_THEME_DARK => Theme::Dark, _ => Theme::Gray };
                     let result = (*state).editor.borrow_mut().set_theme(theme);
@@ -1410,17 +2202,18 @@ unsafe extern "system" fn window_proc(
                         Ok(()) => { EnumThreadWindows(GetCurrentThreadId(), Some(notify_theme), 0); }
                         Err(error) => alert(hwnd, &format!("Could not save the theme: {error}")),
                     }
-                } else if id == CMD_ZOOM_IN || id == CMD_ZOOM_OUT {
+                } else if id == CMD_ZOOM_IN || id == CMD_ZOOM_OUT || id == CMD_ZOOM_RESET {
                     let mut numerator = 0u32;
                     let mut denominator = 0u32;
                     if SendMessageW((*state).edit, EM_GETZOOM, &mut numerator as *mut _ as usize, &mut denominator as *mut _ as isize) == 0 || denominator == 0 {
                         alert(hwnd, "Could not read the editor zoom level.");
                     } else {
                         let current = (u64::from(numerator) * 100 / u64::from(denominator)) as i32;
-                        let target = (current + if id == CMD_ZOOM_IN { 10 } else { -10 }).clamp(10, 500);
+                        let target = if id == CMD_ZOOM_RESET { 100 } else { (current + if id == CMD_ZOOM_IN { 10 } else { -10 }).clamp(10, 500) };
                         if SendMessageW((*state).edit, EM_SETZOOM, target as usize, 100) == 0 {
                             alert(hwnd, "Could not change the editor zoom level.");
                         }
+                        update_status(state);
                     }
                     SetFocus((*state).edit);
                 } else if id == CMD_SPLIT_TABS {
@@ -1513,7 +2306,7 @@ unsafe extern "system" fn window_proc(
                             encoding,
                         );
                         match result {
-                            Ok(()) => refresh_active_title(hwnd, state),
+                            Ok(()) => { refresh_active_title(hwnd, state); update_status(state); },
                             Err(error) => alert(hwnd, &error.to_string()),
                         }
                     }
@@ -1655,6 +2448,7 @@ unsafe extern "system" fn window_proc(
                 if !(*state).font.is_null() {
                     DeleteObject((*state).font);
                 }
+                if !(*state).status_font.is_null() { DeleteObject((*state).status_font); }
                 for brush in (*state).brushes { if !brush.is_null() { DeleteObject(brush); } }
                 drop(Box::from_raw(state));
                 WINDOWS.with(|count| {

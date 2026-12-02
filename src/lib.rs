@@ -16,3 +16,8 @@ pub mod file_save;
 pub mod startup;
 pub mod legacy;
 pub mod theme;
+pub mod document_search;
+pub mod font;
+pub mod history;
+pub mod datetime;
+pub mod spellcheck;
