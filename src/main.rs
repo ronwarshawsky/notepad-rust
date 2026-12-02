@@ -6,14 +6,14 @@ mod markdown_ui;
 mod spelling_ui;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
-    import, legacy, session,
+    import, legacy, session, temporary_recovery,
     startup::{self, StartupState},
     theme::Theme,
     text_file::{self, Encoding, LineEnding},
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
@@ -96,6 +96,7 @@ const CMD_SPELLING: usize = 172;
 const CMD_PRINT_FIELDS: usize = 173;
 const CMD_RECENT_FILES: usize = 174;
 const CMD_MARKDOWN_PREVIEW: usize = 175;
+const CMD_TEMP_RECOVERY: usize = 176;
 const EDIT_ID: usize = 201;
 const TAB_ID: usize = 202;
 const STATUS_ID: usize = 203;
@@ -175,6 +176,10 @@ struct SearchRow {
     window_id: String,
     tab_id: String,
     title: String,
+    title_sort: String,
+    path: String,
+    path_sort: String,
+    window_number: usize,
     search_text: String,
 }
 
@@ -191,6 +196,8 @@ struct SearchData {
     brushes: [HBRUSH; 5],
     rows: Vec<SearchRow>,
     visible: Vec<usize>,
+    sort_column: usize,
+    ascending: bool,
     has_snapshot: bool,
     incomplete: bool,
     initialized: bool,
@@ -208,13 +215,13 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-struct Palette { text: u32, colors: [u32; 5] }
+struct Palette { text: u32, selected_tab_text: u32, colors: [u32; 5] }
 const fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | (green << 8) | (blue << 16) }
 fn palette(theme: Theme) -> Palette {
     match theme {
-        Theme::Light => Palette { text: rgb(24, 27, 31), colors: [rgb(255,255,255), rgb(227,231,236), rgb(226,231,237), rgb(255,255,255), rgb(100,111,125)] },
-        Theme::Dark => Palette { text: rgb(241,243,246), colors: [rgb(20,22,26), rgb(28,31,37), rgb(43,48,56), rgb(65,75,89), rgb(153,166,183)] },
-        Theme::Gray => Palette { text: rgb(250,250,250), colors: [rgb(64,68,73), rgb(78,83,89), rgb(88,95,103), rgb(112,122,134), rgb(191,201,210)] },
+        Theme::Light => Palette { text: rgb(24, 27, 31), selected_tab_text: rgb(0,77,170), colors: [rgb(255,255,255), rgb(227,231,236), rgb(226,231,237), rgb(255,255,255), rgb(100,111,125)] },
+        Theme::Dark => Palette { text: rgb(241,243,246), selected_tab_text: rgb(165,215,255), colors: [rgb(20,22,26), rgb(28,31,37), rgb(43,48,56), rgb(65,75,89), rgb(153,166,183)] },
+        Theme::Gray => Palette { text: rgb(250,250,250), selected_tab_text: rgb(190,225,255), colors: [rgb(64,68,73), rgb(78,83,89), rgb(88,95,103), rgb(31,70,101), rgb(191,201,210)] },
     }
 }
 
@@ -669,9 +676,13 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                             x: (lparam as u16 as i16) as i32, y: ((lparam >> 16) as u16 as i16) as i32,
                         };
                         let mut bounds = std::mem::zeroed();
-                        if ClientToScreen(hwnd, &mut point) == 0 || GetWindowRect(parent, &mut bounds) == 0 {
+                        if GetClientRect(hwnd, &mut bounds) == 0 {
                             alert(parent, "Could not determine where to move the tab.");
                         } else if point.x < bounds.left || point.x >= bounds.right || point.y < bounds.top || point.y >= bounds.bottom {
+                            if ClientToScreen(hwnd, &mut point) == 0 {
+                                alert(parent, "Could not determine where to move the tab.");
+                                return 0;
+                            }
                             if let Some((target, insertion)) = transfer_target(parent, state, point) {
                                 let target_state = data(target);
                                 if !target_state.is_null() && persist_edit(parent, state) && persist_edit(target, target_state) {
@@ -818,7 +829,8 @@ unsafe fn draw_tab(state: *mut WindowData, draw: &DRAWITEMSTRUCT) {
         item.cchTextMax = label.len() as i32;
         if SendMessageW((*state).tabs, TCM_GETITEMW, draw.itemID as usize, &mut item as *mut _ as isize) != 0 {
             SetBkMode(draw.hDC, TRANSPARENT as i32);
-            SetTextColor(draw.hDC, palette((*state).theme).text);
+            let colors = palette((*state).theme);
+            SetTextColor(draw.hDC, if selected { colors.selected_tab_text } else { colors.text });
             let mut rect = draw.rcItem;
             rect.left += 9;
             rect.right -= 30;
@@ -854,6 +866,11 @@ fn tab_title(tab: &rust_notepad::workspace::Tab) -> String {
     if tab.dirty { format!("● {name}") } else { name }
 }
 
+fn tab_tooltip(tab: &rust_notepad::workspace::Tab) -> String {
+    tab.path.as_ref().map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| tab_title(tab))
+}
+
 #[cfg(test)]
 mod title_tests {
     use super::*;
@@ -885,6 +902,39 @@ mod title_tests {
         assert_eq!(tab_title(&tab), "● Historical backup");
         tab.dirty = false;
         assert_eq!(tab_title(&tab), "Historical backup");
+    }
+
+    #[test]
+    #[ntest::timeout(5000)]
+    fn tooltips_show_file_path_or_the_untitled_label() {
+        let mut tab = untitled("preview");
+        assert_eq!(tab_tooltip(&tab), "● Untitled / preview");
+        tab.path = Some(PathBuf::from("C:\\notes\\example.txt"));
+        assert_eq!(tab_tooltip(&tab), "C:\\notes\\example.txt");
+        tab.label = Some("Historical backup".into());
+        assert_eq!(tab_tooltip(&tab), "C:\\notes\\example.txt");
+        tab.path = None;
+        assert_eq!(tab_tooltip(&tab), "● Historical backup");
+    }
+
+    #[test]
+    #[ntest::timeout(5000)]
+    fn selected_tab_text_has_readable_contrast_in_each_theme() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = ((color >> shift) & 255u32) as f64 / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+        }
+        for theme in [Theme::Light, Theme::Dark, Theme::Gray] {
+            let colors = palette(theme);
+            let foreground = luminance(colors.selected_tab_text);
+            let background = luminance(colors.colors[3]);
+            let contrast = (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
+            assert!(contrast >= 4.5, "selected tab contrast must be at least 4.5:1");
+            assert_ne!(colors.selected_tab_text, colors.text);
+        }
     }
 
     #[test]
@@ -973,7 +1023,7 @@ unsafe fn run_locked() -> Result<(), String> {
     unsafe {
         let mut controls: INITCOMMONCONTROLSEX = std::mem::zeroed();
         controls.dwSize = std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32;
-        controls.dwICC = ICC_TAB_CLASSES;
+        controls.dwICC = ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES;
         if InitCommonControlsEx(&controls) == 0 {
             return Err("Could not initialize tab controls.".into());
         }
@@ -1024,15 +1074,12 @@ unsafe fn run_locked() -> Result<(), String> {
         let find_message = RegisterWindowMessageW(FINDMSGSTRINGW);
         if find_message == 0 { return Err("Could not register the Find dialog message.".into()); }
         let _ = FIND_MESSAGE.set(find_message);
-        let ids: Vec<String> = editor
+        let mut pending: VecDeque<String> = editor
             .borrow()
             .windows()
             .iter()
             .map(|w| w.id.clone())
             .collect();
-        for id in ids {
-            create_window(editor.clone(), id)?;
-        }
         let mut shortcuts = [
             ACCEL {
                 fVirt: FVIRTKEY | FCONTROL,
@@ -1077,6 +1124,7 @@ unsafe fn run_locked() -> Result<(), String> {
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'F' as u16, cmd: CMD_FIND as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'H' as u16, cmd: CMD_REPLACE as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'G' as u16, cmd: CMD_GOTO as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'W' as u16, cmd: CMD_WORD_WRAP as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'P' as u16, cmd: CMD_PRINT as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Z' as u16, cmd: CMD_UNDO as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Y' as u16, cmd: CMD_REDO as u16 },
@@ -1090,6 +1138,16 @@ unsafe fn run_locked() -> Result<(), String> {
         if accelerator.is_null() {
             return Err("Could not create keyboard shortcuts.".into());
         }
+        if let Some(id) = pending.pop_front() { create_window(editor.clone(), id)?; }
+        // Restore one window per idle timer tick so already-open editors can
+        // process input and paint while a large session is still loading.
+        let mut restore_timer = if pending.is_empty() { 0 } else { SetTimer(ptr::null_mut(), 0, 1, None) };
+        if restore_timer == 0 && !pending.is_empty() {
+            // If Windows cannot allocate a timer, preserve the original
+            // synchronous recovery path rather than dropping saved windows.
+            for id in pending.drain(..) { create_window_with_activation(editor.clone(), id, false)?; }
+        }
+        let mut restore_failures = Vec::new();
         let mut message: MSG = std::mem::zeroed();
         loop {
             let status = GetMessageW(&mut message, ptr::null_mut(), 0, 0);
@@ -1098,6 +1156,35 @@ unsafe fn run_locked() -> Result<(), String> {
             }
             if status < 0 {
                 return Err("Windows message loop failed.".into());
+            }
+            if restore_timer != 0 && message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == restore_timer {
+                if WINDOWS.with(|count| count.get()) == 0 {
+                    KillTimer(ptr::null_mut(), restore_timer);
+                    restore_timer = 0;
+                    pending.clear();
+                    continue;
+                }
+                while let Some(id) = pending.pop_front() {
+                    // The user can open a not-yet-restored window via All Tabs,
+                    // or alter the session, while recovery is in progress.
+                    let exists = editor.borrow().windows().iter().any(|window| window.id == id);
+                    if exists && editor_window(&id).is_null() {
+                        if let Err(error) = create_window_with_activation(editor.clone(), id, false) {
+                            restore_failures.push(error);
+                        }
+                        break;
+                    }
+                }
+                if pending.is_empty() {
+                    KillTimer(ptr::null_mut(), restore_timer);
+                    restore_timer = 0;
+                    if !restore_failures.is_empty() {
+                        let owner = editor.borrow().windows().iter().map(|window| editor_window(&window.id))
+                            .find(|window| !window.is_null()).unwrap_or(ptr::null_mut());
+                        alert(owner, &format!("{} saved windows could not be displayed. Their session data remains available for the next start. First error: {}", restore_failures.len(), restore_failures[0]));
+                    }
+                }
+                continue;
             }
             let root = GetAncestor(message.hwnd, GA_ROOT);
             if !root.is_null() {
@@ -1132,12 +1219,16 @@ unsafe fn run_locked() -> Result<(), String> {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if restore_timer != 0 { KillTimer(ptr::null_mut(), restore_timer); }
         DestroyAcceleratorTable(accelerator);
         markdown_ui::uninitialize();
     }
     Ok(())
 }
 unsafe fn create_window(editor: SharedEditor, id: String) -> Result<(), String> {
+    unsafe { create_window_with_activation(editor, id, true) }
+}
+unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activate: bool) -> Result<(), String> {
     let (x, y, width, height) = {
         let editor = editor.borrow();
         let state = editor
@@ -1203,9 +1294,8 @@ unsafe fn create_window(editor: SharedEditor, id: String) -> Result<(), String> 
             return Err("Could not create an NR window.".into());
         }
 
-        ShowWindow(hwnd, SW_SHOW);
-
-        SetFocus((*raw).edit);
+        ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        if activate { SetFocus((*raw).edit); }
     }
     Ok(())
 }
@@ -1260,6 +1350,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             CMD_IMPORT,
             wide("Import Microsoft Notepad session").as_ptr(),
         );
+        AppendMenuW(file, MF_STRING, CMD_TEMP_RECOVERY, wide("Open Notepad recovery candidates…").as_ptr());
         AppendMenuW(menu, MF_POPUP, file as usize, wide("File").as_ptr());
         AppendMenuW(
             file,
@@ -1341,7 +1432,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         let view_menu = CreatePopupMenu();
         AppendMenuW(view_menu, MF_STRING, CMD_VIEW_ALL_TABS, wide("View All Tabs…").as_ptr());
         AppendMenuW(view_menu, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(view_menu, MF_STRING, CMD_WORD_WRAP, wide("Word wrap").as_ptr());
+        AppendMenuW(view_menu, MF_STRING, CMD_WORD_WRAP, wide("Word wrap\tCtrl+Shift+W").as_ptr());
         AppendMenuW(view_menu, MF_STRING, CMD_MARKDOWN_PREVIEW, wide("Markdown preview…").as_ptr());
         AppendMenuW(view_menu, MF_STRING, CMD_STATUS_BAR, wide("Status bar").as_ptr());
         AppendMenuW(view_menu, MF_SEPARATOR, 0, ptr::null());
@@ -1439,7 +1530,6 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         (*state).loading.set(false);
         layout(hwnd, state);
         update_status(state);
-        SetFocus((*state).edit);
         true
     }
 }
@@ -2082,7 +2172,10 @@ unsafe fn close_tab_request(hwnd: HWND, state: *mut WindowData, tab_id: &str) {
         };
         let Some((index, was_active, last)) = details else { return; };
         let result = (*state).editor.borrow_mut().close_tab(&(*state).id, tab_id, discard);
-        if result.is_ok() { HISTORIES.with(|histories| { histories.borrow_mut().remove(tab_id); }); }
+        if result.is_ok() {
+            HISTORIES.with(|histories| { histories.borrow_mut().remove(tab_id); });
+            spelling_ui::forget_tab(tab_id);
+        }
         match result {
             Ok(()) if last => { DestroyWindow(hwnd); }
             Ok(()) if !was_active => {
@@ -2487,6 +2580,10 @@ unsafe extern "system" fn window_proc(
                             alert(hwnd, &error);
                         }
                     }
+                } else if id == CMD_TEMP_RECOVERY {
+                    if persist_edit(hwnd, state) {
+                        if let Err(error) = import_temporary_recovery(hwnd, (*state).editor.clone()) { alert(hwnd, &error); }
+                    }
                 } else if id == CMD_NEW_WINDOW {
                     let result = (*state)
                         .editor
@@ -2511,7 +2608,7 @@ unsafe extern "system" fn window_proc(
                         let editor = (*state).editor.borrow();
                         editor.windows().iter().find(|window| window.id == (*state).id)
                             .and_then(|window| window.tabs.get(header.idFrom))
-                            .map(tab_title)
+                            .map(tab_tooltip)
                     };
                     if let Some(title) = title {
                         (*state).tooltip_text = wide(&title);
@@ -2653,7 +2750,8 @@ unsafe fn open_tab_search(owner: HWND, editor: SharedEditor) -> Result<(), Strin
         let state = Box::new(SearchData {
             editor, search: ptr::null_mut(), label: ptr::null_mut(), list: ptr::null_mut(), count: ptr::null_mut(),
             open: ptr::null_mut(), close: ptr::null_mut(), font: ptr::null_mut(), theme, brushes,
-            rows: Vec::new(), visible: Vec::new(), has_snapshot: false, incomplete: false, initialized: false,
+            rows: Vec::new(), visible: Vec::new(), sort_column: 2, ascending: true,
+            has_snapshot: false, incomplete: false, initialized: false,
         });
         let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(0, wide("RustNotepadTabSearch").as_ptr(), wide("All Tabs").as_ptr(),
@@ -2685,10 +2783,42 @@ unsafe fn search_layout(hwnd: HWND, state: *mut SearchData) {
     }
 }
 
+unsafe fn search_table_theme(state: *mut SearchData) {
+    unsafe {
+        let colors = palette((*state).theme);
+        SendMessageW((*state).list, LVM_SETBKCOLOR, 0, colors.colors[0] as isize);
+        SendMessageW((*state).list, LVM_SETTEXTBKCOLOR, 0, colors.colors[0] as isize);
+        SendMessageW((*state).list, LVM_SETTEXTCOLOR, 0, colors.text as isize);
+        InvalidateRect((*state).list, ptr::null(), 1);
+    }
+}
+
+unsafe fn search_sort_indicator(state: *mut SearchData) {
+    unsafe {
+        let header = SendMessageW((*state).list, LVM_GETHEADER, 0, 0) as HWND;
+        if header.is_null() { return; }
+        for column in 0..3 {
+            let mut item: HDITEMW = std::mem::zeroed();
+            item.mask = HDI_FORMAT;
+            if SendMessageW(header, HDM_GETITEMW, column, &mut item as *mut _ as isize) == 0 { continue; }
+            item.fmt &= !((HDF_SORTUP | HDF_SORTDOWN) as i32);
+            if column == (*state).sort_column {
+                item.fmt |= (if (*state).ascending { HDF_SORTUP } else { HDF_SORTDOWN }) as i32;
+            }
+            SendMessageW(header, HDM_SETITEMW, column, &item as *const _ as isize);
+        }
+    }
+}
+
 unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
     unsafe {
         if (*state).search.is_null() || (*state).list.is_null() { return; }
         let rebuild = rebuild || !(*state).has_snapshot;
+        let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let selected_id = if selected >= 0 {
+            (&(*state).visible).get(selected as usize).and_then(|index| (&(*state).rows).get(*index))
+                .map(|row| (row.window_id.clone(), row.tab_id.clone()))
+        } else { None };
         let query = match read_edit((*state).search) {
             Ok(value) => value.trim().to_lowercase(),
             Err(_) => return,
@@ -2699,34 +2829,48 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
             for (number, window) in editor.windows().iter().enumerate() {
                 for tab in &window.tabs {
                     let title = tab_title(tab);
-                    let path = tab.path.as_ref().map(|path| path.to_string_lossy()).unwrap_or_default();
+                    let path = tab.path.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+                    let title_sort = if tab.dirty { title.strip_prefix("● ").unwrap_or(&title) } else { &title }.to_lowercase();
                     rows.push(SearchRow { window_id: window.id.clone(), tab_id: tab.id.clone(),
-                        search_text: format!("{title}\n{path}").to_lowercase(),
-                        title: format!("Window {}  ·  {title}", number + 1) });
+                        search_text: format!("{title}\n{path}\n{}", number + 1).to_lowercase(),
+                        title, title_sort, path_sort: path.to_lowercase(), path, window_number: number + 1 });
                 }
             }
             (*state).rows = rows;
             (*state).has_snapshot = true;
         }
-        let matches: Vec<usize> = (&(*state).rows).iter().enumerate()
+        let mut matches: Vec<usize> = (&(*state).rows).iter().enumerate()
             .filter(|(_, row)| query.is_empty() || row.search_text.contains(&query))
             .map(|(index, _)| index).collect();
+        let rows = &(*state).rows;
+        let column = (*state).sort_column;
+        let ascending = (*state).ascending;
+        matches.sort_by(|left, right| {
+            let a = &rows[*left]; let b = &rows[*right];
+            let order = match column { 0 => a.title_sort.cmp(&b.title_sort),
+                1 => a.path_sort.cmp(&b.path_sort), _ => a.window_number.cmp(&b.window_number) };
+            (if ascending { order } else { order.reverse() }).then_with(|| left.cmp(right))
+        });
         if !rebuild && !(*state).incomplete && matches.as_slice() == (&(*state).visible).as_slice() { return; }
         SendMessageW((*state).list, WM_SETREDRAW, 0, 0);
-        SendMessageW((*state).list, LB_RESETCONTENT, 0, 0);
-        (*state).visible.clear();
-        let mut incomplete = false;
-        for index in matches {
-            let title = wide(&(&(*state).rows)[index].title);
-            let result = SendMessageW((*state).list, LB_ADDSTRING, 0, title.as_ptr() as isize);
-            if result < 0 { incomplete = true; break; }
-            (*state).visible.push(index);
-        }
+        let mut item: LVITEMW = std::mem::zeroed();
+        item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW((*state).list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+        (*state).visible = matches;
+        let incomplete = SendMessageW((*state).list, LVM_SETITEMCOUNT, (*state).visible.len(), 0) == 0;
+        if incomplete { (*state).visible.clear(); SendMessageW((*state).list, LVM_SETITEMCOUNT, 0, 0); }
         (*state).incomplete = incomplete;
+        let selection = selected_id.and_then(|(window, tab)| (&(*state).visible).iter().position(|index| {
+            let row = &(&(*state).rows)[*index]; row.window_id == window && row.tab_id == tab
+        })).or_else(|| if (*state).visible.is_empty() { None } else { Some(0) });
+        if let Some(index) = selection {
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            SendMessageW((*state).list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
+            SendMessageW((*state).list, LVM_ENSUREVISIBLE, index, 0);
+        }
         SendMessageW((*state).list, WM_SETREDRAW, 1, 0);
         InvalidateRect((*state).list, ptr::null(), 1);
-        if !(*state).visible.is_empty() { SendMessageW((*state).list, LB_SETCURSEL, 0, 0); }
-        EnableWindow((*state).open, (!(*state).visible.is_empty()) as i32);
+        EnableWindow((*state).open, selection.is_some() as i32);
         let count = if incomplete { format!("{} tabs shown; list incomplete", (*state).visible.len()) }
                     else { format!("{} tabs", (*state).visible.len()) };
         SetWindowTextW((*state).count, wide(&count).as_ptr());
@@ -2735,9 +2879,15 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
 
 unsafe fn open_search_result(hwnd: HWND, state: *mut SearchData) {
     unsafe {
-        let selected = SendMessageW((*state).list, LB_GETCURSEL, 0, 0);
+        let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
         if selected < 0 { return; }
-        let Some(index) = (&(*state).visible).get(selected as usize).copied() else { return; };
+        open_search_row(hwnd, state, selected as usize);
+    }
+}
+
+unsafe fn open_search_row(hwnd: HWND, state: *mut SearchData, selected: usize) {
+    unsafe {
+        let Some(index) = (&(*state).visible).get(selected).copied() else { return; };
         let Some(row) = (&(*state).rows).get(index) else { return; };
         let window_id = row.window_id.clone();
         let tab_id = row.tab_id.clone();
@@ -2773,13 +2923,13 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         match message {
             WM_CREATE => {
                 let instance = GetModuleHandleW(ptr::null());
-                (*state).label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Search tab names").as_ptr(), WS_CHILD | WS_VISIBLE,
+                (*state).label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Search tabs and file paths").as_ptr(), WS_CHILD | WS_VISIBLE,
                     0, 0, 100, 20, hwnd, SEARCH_LABEL_ID as _, instance, ptr::null());
                 (*state).search = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), ptr::null(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, 0, 100, 28,
                     hwnd, SEARCH_EDIT_ID as _, instance, ptr::null());
-                (*state).list = CreateWindowExW(WS_EX_CLIENTEDGE, wide("LISTBOX").as_ptr(), ptr::null(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+                (*state).list = CreateWindowExW(WS_EX_CLIENTEDGE, wide("SysListView32").as_ptr(), ptr::null(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                     0, 0, 100, 100, hwnd, SEARCH_LIST_ID as _, instance, ptr::null());
                 (*state).count = CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE,
                     0, 0, 100, 28, hwnd, SEARCH_COUNT_ID as _, instance, ptr::null());
@@ -2797,8 +2947,18 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 for control in [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close] {
                     SendMessageW(control, WM_SETFONT, (*state).font as usize, 1);
                 }
-                SendMessageW((*state).list, LB_SETITEMHEIGHT, 0, 22);
-                SendMessageW((*state).search, EM_SETCUEBANNER, 0, wide("Search tab names").as_ptr() as isize);
+                SendMessageW((*state).list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+                for (index, (label, width)) in [("Tab", 275), ("File path", 290), ("Window", 95)].iter().enumerate() {
+                    let mut text = wide(label);
+                    let mut column: LVCOLUMNW = std::mem::zeroed();
+                    column.mask = LVCF_TEXT | LVCF_WIDTH;
+                    column.pszText = text.as_mut_ptr();
+                    column.cx = *width;
+                    if SendMessageW((*state).list, LVM_INSERTCOLUMNW, index, &column as *const _ as isize) < 0 { return -1; }
+                }
+                search_table_theme(state);
+                search_sort_indicator(state);
+                SendMessageW((*state).search, EM_SETCUEBANNER, 0, wide("Search tabs and file paths").as_ptr() as isize);
                 set_caption_theme(hwnd, (*state).theme);
                 (*state).initialized = true;
                 search_layout(hwnd, state);
@@ -2833,6 +2993,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     (*state).brushes = brushes;
                     (*state).theme = theme;
                     set_caption_theme(hwnd, theme);
+                    search_table_theme(state);
                     InvalidateRect(hwnd, ptr::null(), 1);
                     for control in [(*state).label, (*state).search, (*state).list, (*state).count] { InvalidateRect(control, ptr::null(), 1); }
                 } else { alert(hwnd, "Could not apply the selected theme to tab search."); }
@@ -2842,9 +3003,53 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
                 if id == SEARCH_EDIT_ID && code == EN_CHANGE as usize { refresh_search(state, false); }
-                else if id == SEARCH_LIST_ID && code == LBN_DBLCLK as usize { open_search_result(hwnd, state); }
                 else if id == IDOK as usize { open_search_result(hwnd, state); }
                 else if id == IDCANCEL as usize { DestroyWindow(hwnd); }
+                return 0;
+            }
+            WM_NOTIFY if lparam != 0 => {
+                let header = &*(lparam as *const NMHDR);
+                if header.hwndFrom != (*state).list { return DefWindowProcW(hwnd, message, wparam, lparam); }
+                if header.code == LVN_GETDISPINFOW {
+                    let item = &mut (*(lparam as *mut NMLVDISPINFOW)).item;
+                    if item.mask & LVIF_TEXT != 0 && !item.pszText.is_null() && item.cchTextMax > 0 {
+                        let text = usize::try_from(item.iItem).ok().and_then(|index| (&(*state).visible).get(index))
+                            .and_then(|index| (&(*state).rows).get(*index))
+                            .map(|row| match item.iSubItem { 0 => row.title.clone(), 1 => row.path.clone(),
+                                2 => row.window_number.to_string(), _ => String::new() }).unwrap_or_default();
+                        let mut units: Vec<u16> = text.encode_utf16().take(item.cchTextMax.saturating_sub(1) as usize).collect();
+                        if units.last().is_some_and(|unit| (0xd800..=0xdbff).contains(unit)) { units.pop(); }
+                        ptr::copy_nonoverlapping(units.as_ptr(), item.pszText, units.len());
+                        *item.pszText.add(units.len()) = 0;
+                    }
+                    return 0;
+                }
+                if header.code == LVN_COLUMNCLICK {
+                    let column = (*(lparam as *const NMLISTVIEW)).iSubItem;
+                    if (0..3).contains(&column) {
+                        let column = column as usize;
+                        if (*state).sort_column == column { (*state).ascending = !(*state).ascending; }
+                        else { (*state).sort_column = column; (*state).ascending = true; }
+                        search_sort_indicator(state);
+                        refresh_search(state, false);
+                    }
+                    return 0;
+                }
+                if header.code == NM_DBLCLK {
+                    let action = &*(lparam as *const NMITEMACTIVATE);
+                    let mut hit: LVHITTESTINFO = std::mem::zeroed();
+                    hit.pt = action.ptAction;
+                    let index = SendMessageW((*state).list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
+                    if index >= 0 && (hit.flags & (LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON)) != 0 {
+                        open_search_row(hwnd, state, index as usize);
+                    }
+                    return 0;
+                }
+                if header.code == LVN_ITEMCHANGED {
+                    let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+                    EnableWindow((*state).open, i32::from(selected >= 0));
+                    return 0;
+                }
                 return 0;
             }
             WM_CLOSE => { DestroyWindow(hwnd); return 0; }
@@ -2858,14 +3063,27 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
 }
 
-unsafe fn import_session(hwnd: HWND, editor: SharedEditor) -> Result<(), String> {
-    let local = match std::env::var_os("NR_NOTEPAD_LOCALSTATE") {
+fn notepad_local_state() -> Result<PathBuf, String> {
+    Ok(match std::env::var_os("NR_NOTEPAD_LOCALSTATE") {
         Some(path) => PathBuf::from(path),
         None => {
             PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
                 .join("Packages/Microsoft.WindowsNotepad_8wekyb3d8bbwe/LocalState")
         }
-    };
+    })
+}
+
+unsafe fn import_temporary_recovery(hwnd: HWND, editor: SharedEditor) -> Result<(), String> {
+    let local = notepad_local_state()?;
+    let before = editor.borrow().windows().len();
+    let report = temporary_recovery::import(&mut editor.borrow_mut(), &local)
+        .map_err(|error| format!("Could not read Notepad recovery candidates: {error}"))?;
+    unsafe { present_import_report(hwnd, editor, before, report, "Notepad recovery candidates",
+        "Temporary and backup files are read only and opened as unsaved copies. They may be stale, incomplete, or duplicates; review them before keeping or discarding them.") }
+}
+
+unsafe fn import_session(hwnd: HWND, editor: SharedEditor) -> Result<(), String> {
+    let local = notepad_local_state()?;
     let backups = match std::env::var_os("NR_NOTEPAD_BACKUPS") {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
@@ -2922,8 +3140,9 @@ unsafe fn present_import_report(
         .map(|window| window.id.clone())
         .collect();
     let mut result = format!(
-        "{}\r\n\r\nImported {} windows and {} tabs. {}\r\n\r\n",
-        heading, report.windows_imported, report.tabs_imported, description
+        "{}\r\n\r\nImported {} window{} and {} tab{}. {}\r\n\r\n",
+        heading, report.windows_imported, if report.windows_imported == 1 { "" } else { "s" },
+        report.tabs_imported, if report.tabs_imported == 1 { "" } else { "s" }, description
     );
     for id in ids {
         if let Err(error) = unsafe { create_window(editor.clone(), id.clone()) } {

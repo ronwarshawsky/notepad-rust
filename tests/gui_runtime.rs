@@ -17,7 +17,7 @@ use windows_sys::Win32::{
         Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE}},
     UI::{
         Controls::{EM_CANUNDO, EM_UNDO, EM_GETLINECOUNT, EM_GETSEL, EM_SETSEL, EM_REPLACESEL, TCM_GETCURSEL, TCM_GETITEMCOUNT,
-            LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_SETITEMSTATE, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED},
+            LVITEMW, LVIF_TEXT, LVM_GETITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_SETITEMSTATE, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED},
         WindowsAndMessaging::*,
     },
 };
@@ -394,8 +394,10 @@ fn large_markdown_preview_keeps_editor_responsive_and_renders_the_end() {
     assert_eq!(restored.windows()[0].tabs[0].text, format!("latest update first update {source}"));
 }
 fn start(path: &std::path::Path) -> OwnedChild {
+    let binary = std::env::var_os("NR_GUI_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_rust-notepad").into());
     OwnedChild(
-        Command::new(env!("CARGO_BIN_EXE_rust-notepad"))
+        Command::new(binary)
             .env("NR_SESSION_PATH", path)
             .env("NR_WEBVIEW_DATA_DIR", path.parent().unwrap().join("webview2"))
             .stdin(Stdio::null())
@@ -556,6 +558,373 @@ fn opens_log_file_adds_local_timestamp_and_preserves_it_across_restart() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn spelling_an_empty_tab_then_typing_uses_the_actual_provider_and_recovers() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-empty.sqlite");
+    { let mut editor = Editor::open(&session).unwrap(); editor.new_window().unwrap(); }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let edit = unsafe { GetDlgItem(hwnd, 201) };
+    send(hwnd, WM_COMMAND, 172, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let read = |window: HWND| {
+        let len = send(window, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let n = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    };
+    let language = unsafe { GetDlgItem(dialog, 501) };
+    let status = unsafe { GetDlgItem(dialog, 508) };
+    send(unsafe { GetDlgItem(dialog, 511) }, BM_CLICK, 0, 0);
+    assert!(read(status).contains("Select the word"));
+    send(language, WM_SETTEXT, 0, wide("zxx-ZZ").as_ptr() as isize);
+    send(dialog, WM_COMMAND, 505, 0);
+    while !read(status).contains("no spelling provider") {
+        assert!(Instant::now() < deadline, "unsupported language was not reported: {}", read(status));
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(language, WM_SETTEXT, 0, wide("en-US").as_ptr() as isize);
+    send(dialog, WM_COMMAND, 505, 0);
+    while !read(status).contains("No more spelling issues") {
+        assert!(Instant::now() < deadline, "blank tab did not complete: {}", read(status));
+        thread::sleep(Duration::from_millis(25));
+    }
+    for character in "spelinggg".chars() { send(edit, WM_CHAR, character as usize, 0); }
+    send(edit, EM_SETSEL, 0, 0);
+    send(dialog, WM_COMMAND, 505, 0);
+    while read(unsafe { GetDlgItem(dialog, 502) }) != "spelinggg" {
+        assert!(Instant::now() < deadline, "new text was not checked: {}", read(status));
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    assert_eq!(read(unsafe { GetDlgItem(windows[0], 201) }), "spelinggg");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn temporary_notepad_snapshots_open_as_reviewable_unsaved_copies() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("LocalState");
+    let cache = local.join("TabState");
+    std::fs::create_dir_all(&cache).unwrap();
+    let source = cache.join("03020100-0504-0706-0809-0a0b0c0d0e0f.bin.tmp");
+    let record: Vec<u8> = "4e50000001000001000000077200650063006f0076006500720001a9dece7f".as_bytes()
+        .chunks_exact(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
+    std::fs::write(&source, &record).unwrap();
+    std::fs::write(cache.join("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.bin.tmp"), []).unwrap();
+    let session = dir.path().join("recovery.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, "existing note".into(), 0, 0).unwrap();
+    }
+    let binary = std::env::var_os("NR_GUI_TEST_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_rust-notepad").into());
+    let mut app = OwnedChild(Command::new(binary).env("NR_SESSION_PATH", &session).env("NR_NOTEPAD_LOCALSTATE", &local)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let original = wait_for_windows(&mut app, 1)[0];
+    send(original, WM_COMMAND, 176, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let report = loop {
+        if let Some(report) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadImportReport"
+        }) { break report; }
+        assert!(Instant::now() < deadline, "recovery report did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let report_edit = unsafe { GetDlgItem(report, 1) };
+    let mut report_text = vec![0u16; 2048];
+    let n = send(report_edit, WM_GETTEXT, report_text.len(), report_text.as_mut_ptr() as isize) as usize;
+    let report_text = String::from_utf16(&report_text[..n]).unwrap();
+    assert!(report_text.contains("Imported 1 window and 1 tab"));
+    assert!(report_text.contains("may be stale, incomplete, or duplicates"));
+    send(report, WM_CLOSE, 0, 0);
+    let windows = wait_for_windows(&mut app, 2);
+    let recovered = *windows.iter().find(|window| **window != original).unwrap();
+    let edit = unsafe { GetDlgItem(recovered, 201) };
+    let mut text = [0u16; 64];
+    let n = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+    assert_eq!(String::from_utf16(&text[..n]).unwrap(), "recover");
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    send(edit, WM_CHAR, 'X' as usize, 0);
+    assert_ne!(unsafe { PostMessageW(recovered, WM_COMMAND, 106, 0) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let save_dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "#32770"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "recovery copy did not request a save path");
+        thread::sleep(Duration::from_millis(25));
+    };
+    send(save_dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    send(original, WM_COMMAND, 176, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let second_report = loop {
+        if let Some(report) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadImportReport"
+        }) { break report; }
+        assert!(Instant::now() < deadline, "second recovery report did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let mut report_text = vec![0u16; 2048];
+    let n = send(unsafe { GetDlgItem(second_report, 1) }, WM_GETTEXT, report_text.len(), report_text.as_mut_ptr() as isize) as usize;
+    let report_text = String::from_utf16(&report_text[..n]).unwrap();
+    assert!(report_text.contains("Imported 0 windows and 0 tabs"));
+    assert!(report_text.contains("already open"));
+    send(second_report, WM_CLOSE, 0, 0);
+    assert_eq!(wait_for_windows(&mut app, 2).len(), 2);
+    stop(&mut app, &windows);
+    assert_eq!(std::fs::read(&source).unwrap(), record);
+    let editor = Editor::open(&session).unwrap();
+    assert!(editor.windows().iter().flat_map(|window| &window.tabs).any(|tab| tab.text == "recoverX" && tab.path.is_none() && tab.dirty));
+    drop(editor);
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 2);
+    let contents: HashSet<_> = windows.iter().map(|window| {
+        let edit = unsafe { GetDlgItem(*window, 201) };
+        let mut text = [0u16; 64];
+        let n = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    }).collect();
+    assert_eq!(contents, HashSet::from(["existing note".into(), "recoverX".into()]));
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn spelling_adds_a_unique_word_to_windows_dictionary_and_removes_it_afterward() {
+    use windows::{core::{Interface, PCWSTR}, Win32::{Globalization::{ISpellChecker2, ISpellCheckerFactory, SpellCheckerFactory},
+        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED}}};
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_DICTIONARY_TEST").as_deref(), Ok("1"), "this test changes the current Windows user's dictionary temporarily");
+    fn dictionary(word: Option<&str>) -> Result<(), String> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|error| error.to_string())?;
+            let result = (|| -> Result<(), String> {
+                let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).map_err(|error| error.to_string())?;
+                let language = wide("en-US");
+                let checker = factory.CreateSpellChecker(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?;
+                let checker: ISpellChecker2 = checker.cast().map_err(|error| error.to_string())?;
+                if let Some(word) = word { checker.Remove(PCWSTR(wide(word).as_ptr())).map_err(|error| error.to_string())?; }
+                Ok(())
+            })();
+            CoUninitialize();
+            result
+        }
+    }
+    struct Cleanup { word: String, armed: bool }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.armed { if let Err(error) = dictionary(Some(&self.word)) { eprintln!("Failed to remove synthetic test word {}: {error}", self.word); } }
+        }
+    }
+    dictionary(None).expect("Windows dictionary removal support is required before testing addition");
+    let number = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let suffix: String = (0..24).map(|shift| (b'a' + ((number >> (shift * 4)) & 15) as u8) as char).collect();
+    let word = format!("nrspelltest{suffix}");
+    let flagged = || rust_notepad::spellcheck::check("en-US", &word).unwrap().iter()
+        .any(|issue| issue.start == 0 && issue.length as usize == word.encode_utf16().count());
+    assert!(flagged(), "the unique synthetic word must not already be in the dictionary");
+    let mut cleanup = Cleanup { word: word.clone(), armed: true };
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("dictionary.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, word.clone(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    send(windows[0], WM_COMMAND, 172, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let language = unsafe { GetDlgItem(dialog, 501) };
+    let result = unsafe { GetDlgItem(dialog, 502) };
+    let add = unsafe { GetDlgItem(dialog, 510) };
+    assert!(!add.is_null());
+    send(language, WM_SETTEXT, 0, wide("en-US").as_ptr() as isize);
+    send(dialog, WM_COMMAND, 505, 0);
+    loop {
+        let mut text = [0u16; 128];
+        let n = send(result, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        if String::from_utf16(&text[..n]).unwrap() == word { break; }
+        assert!(Instant::now() < deadline, "synthetic word was not identified");
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(add, BM_CLICK, 0, 0);
+    while flagged() {
+        assert!(Instant::now() < deadline, "Windows did not retain the added word");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let status = unsafe { GetDlgItem(dialog, 508) };
+    loop {
+        let mut text = [0u16; 256];
+        let n = send(status, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        if String::from_utf16(&text[..n]).unwrap().contains("Added to the Windows dictionary") { break; }
+        assert!(Instant::now() < deadline, "the dictionary update was not confirmed in the dialog");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    send(edit, EM_SETSEL, 0, word.encode_utf16().count() as isize);
+    let remove = unsafe { GetDlgItem(dialog, 511) };
+    assert!(!remove.is_null());
+    send(remove, BM_CLICK, 0, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !flagged() {
+        assert!(Instant::now() < deadline, "the synthetic word still appears in the Windows dictionary after removal: {word}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    loop {
+        let mut text = [0u16; 256];
+        let n = send(status, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        if String::from_utf16(&text[..n]).unwrap().contains("Removed from the Windows dictionary") { break; }
+        assert!(Instant::now() < deadline, "the dictionary removal was not confirmed in the dialog");
+        thread::sleep(Duration::from_millis(25));
+    }
+    cleanup.armed = false;
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn spelling_ignore_all_uses_windows_provider_without_changing_document_or_dictionary() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-ignore.sqlite");
+    let source = "spelinggg and spelinggg";
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, source.into(), 0, 0).unwrap();
+        let other = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &other, format!("{source} second"), 0, 0).unwrap();
+        editor.select_tab(&id, &tab).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let edit = unsafe { GetDlgItem(hwnd, 201) };
+    let open = || {
+        send(hwnd, WM_COMMAND, 172, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+                let mut class = [0u16; 64];
+                let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+                String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+            }) { return dialog; }
+            assert!(Instant::now() < deadline, "spelling dialog did not open");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let read = |window: HWND| {
+        let length = send(window, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; length + 1];
+        let count = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    let check = |dialog: HWND, expected: &str, control: i32| {
+        send(unsafe { GetDlgItem(dialog, 501) }, WM_SETTEXT, 0, wide("en-US").as_ptr() as isize);
+        send(dialog, WM_COMMAND, 505, 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if read(unsafe { GetDlgItem(dialog, control) }).contains(expected) { break; }
+            assert!(Instant::now() < deadline, "spelling result did not appear: {}", read(unsafe { GetDlgItem(dialog, 508) }));
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let dialog = open();
+    check(dialog, "spelinggg", 502);
+    send(dialog, WM_COMMAND, 509, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !read(unsafe { GetDlgItem(dialog, 508) }).contains("No more spelling issues") {
+        assert!(Instant::now() < deadline, "ignore all did not advance: {}", read(unsafe { GetDlgItem(dialog, 508) }));
+        thread::sleep(Duration::from_millis(25));
+    }
+    check(dialog, "No more spelling issues", 508);
+    assert_eq!(read(edit), source);
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    let dialog = open();
+    check(dialog, "No more spelling issues", 508);
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    let tabs = unsafe { GetDlgItem(hwnd, 202) };
+    let select_tab = |x: isize, expected: &str| {
+        let point = (12isize << 16) | x;
+        unsafe { assert_ne!(PostMessageW(tabs, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(tabs, WM_LBUTTONUP, 0, point), 0); }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read(edit) != expected {
+            assert!(Instant::now() < deadline, "tab did not become active");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    select_tab(300, &format!("{source} second"));
+    let dialog = open();
+    check(dialog, "spelinggg", 502);
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    select_tab(80, source);
+    let dialog = open();
+    check(dialog, "No more spelling issues", 508);
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+    let restored = Editor::open(&session).unwrap();
+    assert_eq!(restored.windows()[0].tabs[0].text, source);
+    assert_eq!(restored.windows()[0].tabs[1].text, format!("{source} second"));
+    drop(restored);
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    send(hwnd, WM_COMMAND, 172, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not reopen after restart");
+        thread::sleep(Duration::from_millis(25));
+    };
+    check(dialog, "spelinggg", 502);
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn native_spelling_dialog_checks_replaces_and_undoes_without_overwriting_stale_text() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -711,6 +1080,68 @@ fn dragging_tabs_reorders_them_without_losing_text_selection_or_undo() {
     let mut app = start(&session);
     let windows = wait_for_windows(&mut app, 1);
     assert_eq!(read(unsafe { GetDlgItem(windows[0], 201) }), "first 🦀X");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn dragging_selected_tab_into_editor_detaches_and_preserves_unsaved_text() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("detach-inside.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let first = window.tabs[0].id.clone();
+        editor.edit(&id, &first, "first".into(), 0, 0).unwrap();
+        let second = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &second, "second 🦀".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let source = windows[0];
+    unsafe { ShowWindow(source, SW_MAXIMIZE); }
+    let tabs = unsafe { GetDlgItem(source, 202) };
+    let edit = unsafe { GetDlgItem(source, 201) };
+    let read = |window: HWND| {
+        let mut text = [0u16; 64];
+        let n = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    };
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    send(edit, WM_CHAR, 'X' as usize, 0);
+    let selected = (10isize << 16) | 300;
+    let empty_strip = (10isize << 16) | 700;
+    send(tabs, WM_LBUTTONDOWN, 1, selected);
+    send(tabs, WM_MOUSEMOVE, 1, empty_strip);
+    send(tabs, WM_LBUTTONUP, 0, empty_strip);
+    assert_eq!(visible_windows(app.0.id()).len(), 1, "a drop in the empty tab strip must not detach");
+    assert_eq!(send(tabs, TCM_GETITEMCOUNT, 0, 0), 2);
+    let drop_in_editor = (140isize << 16) | 310;
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 310, y: 140 };
+    let mut outer = unsafe { std::mem::zeroed() };
+    assert_ne!(unsafe { ClientToScreen(tabs, &mut point) }, 0);
+    assert_ne!(unsafe { GetWindowRect(source, &mut outer) }, 0);
+    assert!(point.x >= outer.left && point.x < outer.right && point.y >= outer.top && point.y < outer.bottom);
+    send(tabs, WM_LBUTTONDOWN, 1, selected);
+    send(tabs, WM_MOUSEMOVE, 1, drop_in_editor);
+    send(tabs, WM_LBUTTONUP, 0, drop_in_editor);
+    let windows = wait_for_windows(&mut app, 2);
+    let detached = *windows.iter().find(|window| **window != source).unwrap();
+    let detached_edit = unsafe { GetDlgItem(detached, 201) };
+    assert_eq!(send(tabs, TCM_GETITEMCOUNT, 0, 0), 1);
+    assert_eq!(read(edit), "first");
+    assert_eq!(read(detached_edit), "second 🦀X");
+    assert_ne!(send(detached_edit, EM_UNDO, 0, 0), 0);
+    assert_eq!(read(detached_edit), "second 🦀");
+    send(detached, WM_COMMAND, 148, 0);
+    assert_eq!(read(detached_edit), "second 🦀X");
+    stop(&mut app, &windows);
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 2);
+    let contents: HashSet<_> = windows.iter().map(|window| read(unsafe { GetDlgItem(*window, 201) })).collect();
+    assert_eq!(contents, HashSet::from(["first".into(), "second 🦀X".into()]));
     stop(&mut app, &windows);
 }
 
@@ -1264,6 +1695,151 @@ fn font_choice_updates_all_windows_and_survives_restart() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn hovering_file_tab_shows_full_path_and_untitled_keeps_its_label() {
+    use windows::Win32::{Foundation::HWND as AutomationHwnd, System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED}, UI::Accessibility::{CUIAutomation, IUIAutomation}};
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("tooltip.sqlite");
+    let file = dir.path().join("notes-🦀.txt");
+    std::fs::write(&file, "file content").unwrap();
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let id = editor.new_window().unwrap().id.clone();
+        editor.set_bounds(&id, 80, 80, 1000, 500).unwrap();
+        editor.open_file(&id, &file).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let tabs = unsafe { GetDlgItem(hwnd, 202) };
+    let tooltip = send(tabs, 0x132d, 0, 0) as HWND; // TCM_GETTOOLTIPS
+    assert!(!tooltip.is_null());
+    let process = unsafe { OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, 0, app.0.id()) };
+    assert!(!process.is_null());
+    let remote = unsafe { VirtualAllocEx(process, std::ptr::null(), std::mem::size_of::<windows_sys::Win32::Foundation::RECT>(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!remote.is_null());
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap(); }
+    let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap() };
+    for (index, expected) in [(1, file.to_string_lossy().into_owned()), (0, "Untitled".to_string())] {
+        assert_ne!(send(tabs, 0x130a, index, remote as isize), 0); // TCM_GETITEMRECT
+        let mut rect = unsafe { std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>() };
+        assert_ne!(unsafe { ReadProcessMemory(process, remote, (&mut rect as *mut windows_sys::Win32::Foundation::RECT).cast(), std::mem::size_of_val(&rect), std::ptr::null_mut()) }, 0);
+        let mut point = windows_sys::Win32::Foundation::POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+        assert_ne!(unsafe { ClientToScreen(tabs, &mut point) }, 0);
+        assert_ne!(unsafe { SetCursorPos(point.x, point.y + 100) }, 0);
+        thread::sleep(Duration::from_millis(200));
+        assert_ne!(unsafe { SetCursorPos(point.x, point.y) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let name = unsafe { automation.ElementFromHandle(AutomationHwnd(tooltip)).ok().and_then(|element| element.CurrentName().ok()).map(|name| name.to_string()).unwrap_or_default() };
+            if unsafe { IsWindowVisible(tooltip) } != 0 && name.contains(&expected) { break; }
+            assert!(Instant::now() < deadline, "tooltip did not show {expected:?}; observed {name:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    drop(automation);
+    unsafe { CoUninitialize(); VirtualFreeEx(process, remote, 0, MEM_RELEASE); CloseHandle(process); }
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn selected_tab_uses_blue_text_in_each_theme() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tab-colors.sqlite");
+    {
+        let mut editor = Editor::open(&path).unwrap();
+        let id = editor.new_window().unwrap().id.clone();
+        editor.set_bounds(&id, 80, 80, 1000, 500).unwrap();
+        let tab = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &tab, "Selected document".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&path);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let tabs = unsafe { GetDlgItem(hwnd, 202) };
+    assert!(!tabs.is_null());
+    let process = unsafe { OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, 0, app.0.id()) };
+    assert!(!process.is_null());
+    let remote = unsafe { VirtualAllocEx(process, std::ptr::null(), std::mem::size_of::<windows_sys::Win32::Foundation::RECT>(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!remote.is_null());
+    let tab_rect = |index| {
+        assert_ne!(send(tabs, 0x130a, index, remote as isize), 0);
+        let mut rect = unsafe { std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>() };
+        assert_ne!(unsafe { ReadProcessMemory(process, remote, (&mut rect as *mut windows_sys::Win32::Foundation::RECT).cast(), std::mem::size_of_val(&rect), std::ptr::null_mut()) }, 0);
+        rect
+    };
+    for (theme, selected_color) in [(150, 0x00aa4d00), (151, 0x00ffd7a5), (152, 0x00ffe1be)] {
+        send(hwnd, WM_COMMAND, theme, 0);
+        for selected in [0, 1] {
+            let rect = tab_rect(selected);
+            let point = (((rect.top + rect.bottom) / 2) as isize) << 16 | ((rect.left + rect.right) / 2) as isize;
+            send(tabs, WM_LBUTTONDOWN, 1, point);
+            send(tabs, WM_LBUTTONUP, 0, point);
+            assert_eq!(send(tabs, TCM_GETCURSEL, 0, 0), selected as isize);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let count = unsafe {
+                let dc = GetDC(tabs);
+                assert!(!dc.is_null());
+                let mut count = 0;
+                for y in rect.top..rect.bottom { for x in rect.left..rect.right {
+                    if GetPixel(dc, x, y) == selected_color { count += 1; }
+                }}
+                ReleaseDC(tabs, dc);
+                count
+                };
+                if count >= 3 { break; }
+                assert!(Instant::now() < deadline, "selected tab {selected} text color {selected_color:#x} was not painted");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE); CloseHandle(process); }
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn word_wrap_shortcut_toggles_without_closing_the_tab() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_CONTROL, VK_SHIFT};
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wrap-shortcut.sqlite");
+    let mut app = start(&path);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let tabs = unsafe { GetDlgItem(hwnd, 202) };
+    let mut edit = unsafe { GetDlgItem(hwnd, 201) };
+    send(edit, WM_SETTEXT, 0, wide(&"long line ".repeat(200)).as_ptr() as isize);
+    let unwrapped = send(edit, EM_GETLINECOUNT, 0, 0);
+    assert_ne!(unsafe { SetForegroundWindow(hwnd) }, 0);
+    let toggle = || unsafe {
+        keybd_event(VK_CONTROL as u8, 0, 0, 0);
+        keybd_event(VK_SHIFT as u8, 0, 0, 0);
+        keybd_event(b'W', 0, 0, 0);
+        keybd_event(b'W', 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_SHIFT as u8, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+    };
+    for wrapped in [true, false] {
+        toggle();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = unsafe { GetDlgItem(hwnd, 201) };
+            if !current.is_null() && current != edit { edit = current; break; }
+            assert!(Instant::now() < deadline, "wrap shortcut did not replace the editor");
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(send(tabs, TCM_GETITEMCOUNT, 0, 0), 1);
+        assert_eq!(send(edit, EM_GETLINECOUNT, 0, 0) > unwrapped, wrapped);
+    }
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn theme_changes_all_windows_and_restores_after_restart() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -1494,6 +2070,128 @@ fn close_button_preserves_active_tab_and_confirms_discard() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn all_tabs_sorts_columns_preserves_selection_and_opens_filtered_row() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sortable-search.sqlite");
+    let alpha = dir.path().join("alpha.txt");
+    let zeta = dir.path().join("zeta.txt");
+    std::fs::write(&alpha, "content 2").unwrap();
+    std::fs::write(&zeta, "content 1").unwrap();
+    {
+        let mut store = Store::open(&path).unwrap();
+        for id in 1..=12 {
+            let (name, file, dirty) = match id {
+                1 => ("alpha".to_owned(), Some(zeta.clone()), true),
+                2 => ("Alpha".to_owned(), Some(alpha.clone()), false),
+                3 => ("zulu".to_owned(), None, true),
+                _ => (format!("note {id:02}"), None, true),
+            };
+            let tab = Tab { id: format!("sort-tab-{id}"), path: file, text: format!("content {id}"),
+                encoding: Encoding::Utf8, dirty, baseline: None, label: Some(name), selection_start: 0, selection_end: 0 };
+            let mut tabs = vec![tab];
+            if id == 3 { tabs.push(Tab { id: "sort-tab-3-other".into(), path: None,
+                text: "other content".into(), encoding: Encoding::Utf8, dirty: true, baseline: None,
+                label: Some("middle".into()), selection_start: 0, selection_end: 0 }); }
+            let mut window = Window { id: format!("sort-window-{id}"), revision: 0, x: 100, y: 100,
+                width: 800, height: 600, active_tab: usize::from(id == 3), word_wrap: false, tabs };
+            store.save_window(&mut window).unwrap();
+        }
+    }
+    let mut app = start(&path);
+    let windows = wait_for_windows(&mut app, 12);
+    send(windows[0], WM_COMMAND, 142, 0);
+    let search = visible_windows(app.0.id()).into_iter().find(|window| {
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+        String::from_utf16_lossy(&class[..n]) == "RustNotepadTabSearch"
+    }).expect("All Tabs did not open");
+    let list = unsafe { GetDlgItem(search, 302) };
+    let filter = unsafe { GetDlgItem(search, 301) };
+    let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
+    assert!(!header.is_null());
+    assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 13);
+    struct Remote { process: windows_sys::Win32::Foundation::HANDLE, memory: *mut std::ffi::c_void }
+    impl Drop for Remote { fn drop(&mut self) { unsafe { VirtualFreeEx(self.process, self.memory, 0, MEM_RELEASE); CloseHandle(self.process); } } }
+    let process = unsafe { OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, 0, app.0.id()) };
+    assert!(!process.is_null());
+    let memory = unsafe { VirtualAllocEx(process, std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!memory.is_null());
+    let remote = Remote { process, memory };
+    let cell = |index: usize, column: i32| -> String {
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.mask = LVIF_TEXT; item.iItem = index as i32; item.iSubItem = column;
+        item.cchTextMax = 1024;
+        item.pszText = unsafe { remote.memory.cast::<u8>().add(512).cast() };
+        assert_ne!(unsafe { WriteProcessMemory(remote.process, remote.memory, (&item as *const LVITEMW).cast(), std::mem::size_of::<LVITEMW>(), std::ptr::null_mut()) }, 0);
+        assert_ne!(send(list, LVM_GETITEMW, 0, remote.memory as isize), 0, "could not read table cell");
+        let mut text = [0u16; 1024];
+        assert_ne!(unsafe { ReadProcessMemory(remote.process, item.pszText.cast(), text.as_mut_ptr().cast(), text.len() * 2, std::ptr::null_mut()) }, 0);
+        let end = text.iter().position(|unit| *unit == 0).unwrap();
+        String::from_utf16(&text[..end]).unwrap()
+    };
+    let click_header = |x: isize, row: usize, column: i32, expected: &str| {
+        let point = (8isize << 16) | x;
+        unsafe { assert_ne!(PostMessageW(header, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(header, WM_LBUTTONUP, 0, point), 0); }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cell(row, column) != expected {
+            assert!(Instant::now() < deadline, "column click did not produce the expected order");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(cell(1, 2), "2");
+    assert_eq!(cell(10, 2), "10");
+    click_header(100, 0, 0, "● alpha");
+    assert_eq!(cell(0, 0), "● alpha");
+    assert_eq!(cell(1, 0), "Alpha");
+    click_header(100, 0, 0, "● zulu");
+    assert_eq!(cell(0, 0), "● zulu");
+    let selected = send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+    assert!(selected >= 0);
+    assert_eq!(cell(selected as usize, 2), "1", "sorting changed the selected tab");
+    click_header(350, 12, 1, zeta.to_str().unwrap());
+    assert!(cell(12, 1).ends_with("zeta.txt"));
+    click_header(350, 0, 1, zeta.to_str().unwrap());
+    assert!(cell(0, 1).ends_with("zeta.txt"));
+    click_header(620, 0, 2, "1");
+    assert_eq!(cell(1, 2), "2");
+    assert_eq!(cell(10, 2), "10");
+    click_header(620, 0, 2, "12");
+    assert_eq!(cell(0, 2), "12");
+    send(filter, WM_SETTEXT, 0, wide("no matching tab or path").as_ptr() as isize);
+    assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 0);
+    let count = unsafe { GetDlgItem(search, 303) };
+    let mut count_text = [0u16; 64];
+    let n = send(count, WM_GETTEXT, count_text.len(), count_text.as_mut_ptr() as isize) as usize;
+    assert_eq!(String::from_utf16(&count_text[..n]).unwrap(), "0 tabs");
+    send(filter, WM_SETTEXT, 0, wide("alpha.txt").as_ptr() as isize);
+    assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 1);
+    assert_eq!(cell(0, 2), "2");
+    send(filter, WM_SETTEXT, 0, wide("zulu").as_ptr() as isize);
+    assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 1);
+    assert_eq!(cell(0, 2), "3");
+    let mut rect = unsafe { std::mem::zeroed() };
+    assert_ne!(unsafe { GetClientRect(header, &mut rect) }, 0);
+    let point = (((rect.bottom + 8) as isize) << 16) | 300;
+    unsafe { assert_ne!(PostMessageW(list, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONUP, 0, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONDBLCLK, 1, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONUP, 0, point), 0); }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { IsWindow(search) } != 0 {
+        assert!(Instant::now() < deadline, "double-click did not open the filtered row");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let values: Vec<_> = windows.iter().map(|window| {
+        let edit = unsafe { GetDlgItem(*window, 201) };
+        let mut text = [0u16; 64];
+        let n = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    }).collect();
+    assert!(values.contains(&"content 3".to_owned()), "double-click did not select the requested tab");
+    assert!(!values.contains(&"other content".to_owned()));
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn search_finds_tabs_across_windows_and_reopens_closed_window() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -1543,13 +2241,14 @@ fn search_finds_tabs_across_windows_and_reopens_closed_window() {
         let edit = unsafe { GetDlgItem(search, 301) };
         let list = unsafe { GetDlgItem(search, 302) };
         assert!(!edit.is_null() && !list.is_null());
-        assert_eq!(send(list, LB_GETCOUNT, 0, 0), 3);
+        assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), 3);
         for unit in query.encode_utf16() { send(edit, WM_CHAR, unit as usize, 0); }
-        assert_eq!(send(list, LB_GETCOUNT, 0, 0), expected_count);
-        let point = (5isize << 16) | 8;
-        send(list, WM_LBUTTONDOWN, 1, point);
-        send(list, WM_LBUTTONUP, 0, point);
-        unsafe { assert_ne!(PostMessageW(list, WM_LBUTTONDBLCLK, 1, point), 0); }
+        assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), expected_count);
+        let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut rect = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { GetClientRect(header, &mut rect) }, 0);
+        let point = (((rect.bottom + 8) as isize) << 16) | 300;
+        unsafe { assert_ne!(PostMessageW(list, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONUP, 0, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONDBLCLK, 1, point), 0); assert_ne!(PostMessageW(list, WM_LBUTTONUP, 0, point), 0); }
         search_window(pid, false);
     };
     filter_and_open(second, "aLpHa", 1);
@@ -2545,6 +3244,116 @@ fn word_wrap_preserves_file_text_selection_zoom_and_undo_across_restart() {
 
 #[test]
 #[ntest::timeout(180000)]
+fn restored_editor_accepts_typing_while_other_windows_are_opening() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("responsive-restore.sqlite");
+    {
+        let mut store = Store::open(&path).unwrap();
+        for id in 0..100 {
+            let tabs = (0..100).map(|n| Tab {
+                id: format!("responsive-{id}-{n}"), path: None,
+                text: format!("window {id} tab {n}"), encoding: Encoding::Utf8,
+                dirty: true, baseline: None, label: None, selection_start: 0, selection_end: 0,
+            }).collect();
+            let mut window = Window { id: format!("responsive-{id}"), revision: 0,
+                x: 100, y: 100, width: 800, height: 600, active_tab: 99,
+                word_wrap: false, tabs };
+            store.save_window(&mut window).unwrap();
+        }
+    }
+    let mut app = start(&path);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let first = loop {
+        if let Some(window) = visible_windows(app.0.id()).first() { break *window; }
+        assert!(Instant::now() < deadline, "no restored window appeared");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let edit = unsafe { GetDlgItem(first, 201) };
+    assert!(!edit.is_null());
+    assert_ne!(unsafe { PostMessageW(edit, WM_CHAR, 'X' as usize, 0) }, 0);
+    let mut accepted_while_restoring = false;
+    while Instant::now() < deadline {
+        let count = visible_windows(app.0.id()).len();
+        let mut buffer = [0u16; 64];
+        let mut copied = 0usize;
+        let responded = unsafe { SendMessageTimeoutW(edit, WM_GETTEXT, buffer.len(),
+            buffer.as_mut_ptr() as isize, SMTO_ABORTIFHUNG, 100, &mut copied) } != 0;
+        if responded && buffer.first() == Some(&('X' as u16)) {
+            accepted_while_restoring = visible_windows(app.0.id()).len() < 100;
+            break;
+        }
+        if count >= 100 { break; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(accepted_while_restoring, "typing was not processed before all restored windows appeared");
+    let mut process = 0;
+    let thread_id = unsafe { GetWindowThreadProcessId(first, &mut process) };
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    assert_ne!(unsafe { GetGUIThreadInfo(thread_id, &mut info) }, 0);
+    assert_eq!(info.hwndFocus, edit, "restoring another window stole the editor focus");
+    // All Tabs can open a window that is still in the restore queue. That
+    // window must not be created a second time when the queue reaches it.
+    send(first, WM_COMMAND, 142, 0);
+    let search = visible_windows(app.0.id()).into_iter().find(|hwnd| {
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(*hwnd, class.as_mut_ptr(), class.len() as i32) } as usize;
+        String::from_utf16_lossy(&class[..n]) == "RustNotepadTabSearch"
+    }).expect("All Tabs did not open during restoration");
+    let search_edit = unsafe { GetDlgItem(search, 301) };
+    let search_list = unsafe { GetDlgItem(search, 302) };
+    for unit in "window 99 tab 99".encode_utf16() { send(search_edit, WM_CHAR, unit as usize, 0); }
+    assert_eq!(send(search_list, LVM_GETITEMCOUNT, 0, 0), 1);
+    assert!(visible_windows(app.0.id()).len() < 100, "restore completed before the pending-window test");
+    send(search, WM_COMMAND, IDOK as usize, 0);
+    let windows = wait_for_windows(&mut app, 100);
+    stop(&mut app, &windows);
+    let editor = Editor::open(&path).unwrap();
+    assert_eq!(editor.windows().len(), 100);
+    assert_eq!(editor.windows().iter().map(|window| window.tabs.len()).sum::<usize>(), 10_000);
+    assert_eq!(editor.windows().iter().filter(|window| window.tabs[window.active_tab].text.starts_with('X')).count(), 1);
+    for window in editor.windows() {
+        let id = window.id.strip_prefix("responsive-").unwrap();
+        for (index, tab) in window.tabs.iter().enumerate() {
+            let expected = format!("window {id} tab {index}");
+            assert!(tab.dirty);
+            if index == window.active_tab && tab.text.starts_with('X') {
+                assert_eq!(tab.text, format!("X{expected}"));
+            } else { assert_eq!(tab.text, expected); }
+        }
+    }
+    let saved: Vec<_> = editor.windows().iter().flat_map(|window| window.tabs.iter()
+        .map(|tab| (tab.id.clone(), tab.text.clone(), tab.dirty))).collect();
+    drop(editor);
+    let mut interrupted = start(&path);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let initial = loop {
+        let visible = visible_windows(interrupted.0.id());
+        if !visible.is_empty() { break visible; }
+        assert!(Instant::now() < deadline, "no window appeared for interrupted restore");
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(initial.len() < 100, "restore completed before interruption could be tested");
+    for hwnd in initial { assert_ne!(unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) }, 0); }
+    loop {
+        if interrupted.0.try_wait().unwrap().is_some() { break; }
+        for hwnd in visible_windows(interrupted.0.id()) { unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0); } }
+        assert!(Instant::now() < deadline, "closing windows during restore did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let editor = Editor::open(&path).unwrap();
+    let after: Vec<_> = editor.windows().iter().flat_map(|window| window.tabs.iter()
+        .map(|tab| (tab.id.clone(), tab.text.clone(), tab.dirty))).collect();
+    assert_eq!(after, saved, "interrupted restoration changed the saved session");
+    drop(editor);
+    let mut reopened = start(&path);
+    let windows = wait_for_windows(&mut reopened, 100);
+    stop(&mut reopened, &windows);
+}
+
+#[test]
+#[ntest::timeout(180000)]
 fn restores_100_windows_with_100_tabs_each_through_native_runtime() {
     assert_eq!(
         std::env::var("NR_GUI_TEST").as_deref(),
@@ -2601,9 +3410,9 @@ fn restores_100_windows_with_100_tabs_each_through_native_runtime() {
     let search_edit = unsafe { GetDlgItem(search, 301) };
     let search_list = unsafe { GetDlgItem(search, 302) };
     assert!(!search_edit.is_null() && !search_list.is_null());
-    assert_eq!(send(search_list, LB_GETCOUNT, 0, 0), 10_000);
+    assert_eq!(send(search_list, LVM_GETITEMCOUNT, 0, 0), 10_000);
     for unit in "window 73 tab 99".encode_utf16() { send(search_edit, WM_CHAR, unit as usize, 0); }
-    assert_eq!(send(search_list, LB_GETCOUNT, 0, 0), 1);
+    assert_eq!(send(search_list, LVM_GETITEMCOUNT, 0, 0), 1);
     send(search, WM_COMMAND, IDOK as usize, 0);
     println!("10,000 tabs listed and filtered: {:?}", search_start.elapsed());
     inspect(&windows);

@@ -1,0 +1,37 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="NR - Rust Notepad" Manufacturer="NR" Version="$(var.Version)"
+           UpgradeCode="A5962A44-0169-489E-8953-66AB38F43C85" Scope="perUser">
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of NR is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="NRInstallDirectory" Root="HKCU" Key="Software\RustNotepad\Installer"
+                      Name="InstallDir" Type="raw" />
+    </Property>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="NR">
+          <Component Id="Application" Guid="2CB07CDA-AC31-471F-83D6-CF8D9308B7B3">
+            <File Id="NRExe" Name="rust-notepad.exe" Source="$(var.ExePath)" />
+            <File Id="NRLicense" Name="LICENSE.txt" Source="$(var.LicensePath)" />
+            <File Id="NotepadManagerLicense" Name="NOTEPAD-MANAGER-LICENSE.txt" Source="$(var.NotepadManagerLicensePath)" />
+            <Shortcut Id="NRShortcut" Directory="NRMenu" Name="NR - Rust Notepad"
+                      Target="[#NRExe]" WorkingDirectory="INSTALLFOLDER" />
+            <RemoveFolder Id="RemoveNRMenu" Directory="NRMenu" On="uninstall" />
+            <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\RustNotepad\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\RustNotepad\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="NRMenu" Name="NR - Rust Notepad" />
+    </StandardDirectory>
+    <Feature Id="Main" Title="NR - Rust Notepad">
+      <ComponentRef Id="Application" />
+    </Feature>
+  </Package>
+</Wix>

@@ -558,7 +558,7 @@ fn new_tab() -> Result<Tab, EditorError> {
         selection_end: 0,
     })
 }
-fn new_id() -> Result<String, EditorError> {
+pub(crate) fn new_id() -> Result<String, EditorError> {
     let mut bytes = [0u8; 16];
     let result = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if result.0 < 0 {

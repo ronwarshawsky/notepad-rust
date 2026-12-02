@@ -21,5 +21,6 @@ pub mod font;
 pub mod history;
 pub mod datetime;
 pub mod spellcheck;
+pub mod temporary_recovery;
 pub mod print_format;
 pub mod markdown;

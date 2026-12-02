@@ -2,10 +2,10 @@
 //! Each call owns its COM apartment and can run off the UI thread.
 use std::ptr;
 use windows::{
-    core::{PCWSTR, PWSTR},
+    core::{Interface, PCWSTR, PWSTR},
     Win32::{
         Globalization::{CORRECTIVE_ACTION_DELETE, CORRECTIVE_ACTION_GET_SUGGESTIONS,
-            CORRECTIVE_ACTION_NONE, CORRECTIVE_ACTION_REPLACE, ISpellCheckerFactory, SpellCheckerFactory},
+            CORRECTIVE_ACTION_NONE, CORRECTIVE_ACTION_REPLACE, ISpellChecker2, ISpellCheckerFactory, SpellCheckerFactory},
         System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
     },
@@ -41,8 +41,15 @@ fn wide(text: &str) -> Result<Vec<u16>, String> {
 }
 
 pub fn check(language: &str, text: &str) -> Result<Vec<Issue>, String> {
+    check_with_ignored(language, text, &[])
+}
+
+/// Ignore words for this check using the Windows provider's own matching rules.
+/// The ignored words are not added to the user's persistent dictionary.
+pub fn check_with_ignored(language: &str, text: &str, ignored: &[String]) -> Result<Vec<Issue>, String> {
     let language = wide(language)?;
     let text = wide(text)?;
+    let ignored = ignored.iter().map(|word| wide(word)).collect::<Result<Vec<_>, _>>()?;
     let _apartment = Apartment::initialize()?;
     unsafe {
         let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
@@ -51,6 +58,13 @@ pub fn check(language: &str, text: &str) -> Result<Vec<Issue>, String> {
             return Err("Windows has no spelling provider for the selected language.".into());
         }
         let checker = factory.CreateSpellChecker(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?;
+        for word in &ignored {
+            checker.Ignore(PCWSTR(word.as_ptr())).map_err(|error| format!("Windows could not ignore the selected word: {error}"))?;
+        }
+        // ISpellChecker::Check rejects an empty string, although there can be
+        // no spelling errors in it. Still validate the language and ignored
+        // words above, so empty documents follow the same provider contract.
+        if text.len() == 1 { return Ok(Vec::new()); }
         let errors = checker.Check(PCWSTR(text.as_ptr())).map_err(|error| error.to_string())?;
         let mut result = Vec::new();
         loop {
@@ -93,5 +107,40 @@ pub fn suggestions(language: &str, word: &str) -> Result<Vec<String>, String> {
             result.push(OwnedString(value[0]).read()?);
         }
         Ok(result)
+    }
+}
+
+/// Add a user-selected word to the Windows spelling provider's dictionary.
+pub fn add_to_dictionary(language: &str, word: &str) -> Result<(), String> {
+    if word.is_empty() { return Err("There is no word to add to the dictionary.".into()); }
+    let language = wide(language)?;
+    let word = wide(word)?;
+    let _apartment = Apartment::initialize()?;
+    unsafe {
+        let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("The Windows spelling provider could not be started: {error}"))?;
+        if !factory.IsSupported(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?.as_bool() {
+            return Err("Windows has no spelling provider for the selected language.".into());
+        }
+        let checker = factory.CreateSpellChecker(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?;
+        checker.Add(PCWSTR(word.as_ptr())).map_err(|error| format!("Windows could not add the word to the dictionary: {error}"))
+    }
+}
+
+/// Remove a user-selected word from the Windows spelling provider's dictionary.
+pub fn remove_from_dictionary(language: &str, word: &str) -> Result<(), String> {
+    if word.is_empty() { return Err("There is no word to remove from the dictionary.".into()); }
+    let language = wide(language)?;
+    let word = wide(word)?;
+    let _apartment = Apartment::initialize()?;
+    unsafe {
+        let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("The Windows spelling provider could not be started: {error}"))?;
+        if !factory.IsSupported(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?.as_bool() {
+            return Err("Windows has no spelling provider for the selected language.".into());
+        }
+        let checker = factory.CreateSpellChecker(PCWSTR(language.as_ptr())).map_err(|error| error.to_string())?;
+        let checker: ISpellChecker2 = checker.cast().map_err(|error| format!("This Windows spelling provider cannot remove dictionary words: {error}"))?;
+        checker.Remove(PCWSTR(word.as_ptr())).map_err(|error| format!("Windows could not remove the word from the dictionary: {error}"))
     }
 }
