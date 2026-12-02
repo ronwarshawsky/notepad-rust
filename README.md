@@ -61,6 +61,8 @@ The default session database is `%LOCALAPPDATA%\RustNotepad\session.sqlite`. **S
 
 Word wrap is remembered per window; windows created by splitting tabs inherit it. The status bar setting applies across NR windows. It shows logical line and column numbers, character and selection counts, detected line endings, encoding, and zoom. Wrapped visual lines do not change logical line numbers. Columns and character counts use Unicode scalar values. Zoom is per window and resets when the window is reopened; the selected font applies across windows and is remembered.
 
+Closing a tab removes it from NR's recovery session after you save or discard any unsaved changes; cancelling leaves the tab open. Closing a window preserves its tabs for the next start. Closing a tab does not delete its saved file or any older session backup.
+
 ## Scalability and performance
 
 In one background-desktop run on the development workstation, a debug build of NR reopened a synthetic session of **100 windows with 100 tabs each** and inspected each window's active tab in approximately **5.0 seconds** on the first launch and **5.5 seconds** after restart. Listing, filtering, and opening a result among the 10,000 tabs took approximately **0.94 seconds** in that run. Each synthetic tab contained a short text label. These are single-run observations, not general performance guarantees. Inactive tab contents were not individually checked through the UI in that test. The test is in [gui_runtime.rs](tests/gui_runtime.rs).
