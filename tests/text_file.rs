@@ -2,6 +2,29 @@ use rust_notepad::text_file::{Encoding, TextFile};
 
 #[test]
 #[ntest::timeout(5000)]
+fn log_marker_and_timestamp_preserve_existing_line_endings() {
+    use rust_notepad::text_file::{append_log_timestamp, is_log_file};
+    for text in [".LOG", ".LOG\r\nentry", ".LOG\nentry", ".LOG\rentry"] { assert!(is_log_file(text)); }
+    for text in ["", ".log\n", " .LOG\n", ".LOGGING\n", "x\n.LOG\n"] { assert!(!is_log_file(text)); }
+    assert_eq!(append_log_timestamp(".LOG\r\nentry", "12:00 1/2/2026"), ".LOG\r\nentry\r\n12:00 1/2/2026\r\n");
+    assert_eq!(append_log_timestamp(".LOG\nentry\n", "time"), ".LOG\nentry\ntime\n");
+    assert_eq!(append_log_timestamp(".LOG\rentry", "time"), ".LOG\rentry\rtime\r");
+    assert_eq!(append_log_timestamp(".LOG", "time"), ".LOG\r\ntime\r\n");
+}
+
+#[test]
+#[ntest::timeout(5000)]
+fn converts_mixed_line_endings_without_changing_unicode_content() {
+    use rust_notepad::text_file::{convert_line_endings, LineEnding};
+    let text = "🦀\r\nalpha\nbeta\rgamma\r";
+    assert_eq!(convert_line_endings(text, LineEnding::CrLf), "🦀\r\nalpha\r\nbeta\r\ngamma\r\n");
+    assert_eq!(convert_line_endings(text, LineEnding::Lf), "🦀\nalpha\nbeta\ngamma\n");
+    assert_eq!(convert_line_endings(text, LineEnding::Cr), "🦀\ralpha\rbeta\rgamma\r");
+    assert_eq!(convert_line_endings("", LineEnding::Lf), "");
+}
+
+#[test]
+#[ntest::timeout(5000)]
 fn reads_real_files_in_each_supported_encoding_without_normalizing_content() {
     let directory = tempfile::tempdir().unwrap();
     let text = "alpha\r\n😀 beta\n\r";

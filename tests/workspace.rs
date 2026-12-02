@@ -201,7 +201,7 @@ fn migrates_previous_session_schema_without_losing_unsaved_text() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -250,7 +250,7 @@ fn migrates_version_two_and_preserves_the_saved_file_baseline() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn upgrades_version_three_and_persists_theme_without_changing_tabs() {
     };
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE windows DROP COLUMN word_wrap; DROP TABLE app_settings; PRAGMA user_version=3;").unwrap();
+        conn.execute_batch("DROP TABLE recent_files; ALTER TABLE windows DROP COLUMN word_wrap; DROP TABLE app_settings; PRAGMA user_version=3;").unwrap();
     }
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.load().unwrap(), vec![expected.clone()]);
@@ -296,7 +296,7 @@ fn upgrades_version_four_and_preserves_status_and_wrap_settings() {
     };
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE windows DROP COLUMN word_wrap; ALTER TABLE app_settings DROP COLUMN status_visible; PRAGMA user_version=4;").unwrap();
+        conn.execute_batch("DROP TABLE recent_files; ALTER TABLE windows DROP COLUMN word_wrap; ALTER TABLE app_settings DROP COLUMN status_visible; ALTER TABLE app_settings DROP COLUMN font_family; ALTER TABLE app_settings DROP COLUMN font_size; ALTER TABLE app_settings DROP COLUMN font_weight; ALTER TABLE app_settings DROP COLUMN font_italic; PRAGMA user_version=4;").unwrap();
     }
     let mut store = Store::open(&path).unwrap();
     assert_eq!(store.load().unwrap(), vec![expected.clone()]);
@@ -312,4 +312,61 @@ fn upgrades_version_four_and_preserves_status_and_wrap_settings() {
     assert!(!reopened.status_visible().unwrap());
     assert_eq!(reopened.theme().unwrap(), Theme::Gray);
     assert_eq!(reopened.load().unwrap(), vec![expected]);
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn upgrades_version_five_and_persists_font_without_changing_tabs() {
+    use rust_notepad::font::EditorFont;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("previous-v5.sqlite");
+    let expected = {
+        let mut store = Store::open(&path).unwrap();
+        let mut existing = window(9, 2);
+        store.save_window(&mut existing).unwrap();
+        existing
+    };
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE recent_files; ALTER TABLE app_settings DROP COLUMN font_family; ALTER TABLE app_settings DROP COLUMN font_size; ALTER TABLE app_settings DROP COLUMN font_weight; ALTER TABLE app_settings DROP COLUMN font_italic; PRAGMA user_version=5;").unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.font().unwrap(), EditorFont::default());
+    assert_eq!(store.load().unwrap(), vec![expected.clone()]);
+    let chosen = EditorFont { family: "Segoe UI".into(), size_tenths: 180, weight: 700, italic: true };
+    store.set_font(&chosen).unwrap();
+    assert!(store.set_font(&EditorFont { size_tenths: 0, ..chosen.clone() }).is_err());
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.font().unwrap(), chosen);
+    assert_eq!(store.load().unwrap(), vec![expected]);
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn upgrades_version_six_without_changing_unsaved_tabs_or_settings() {
+    use rust_notepad::font::EditorFont;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("previous-v6.sqlite");
+    let font = EditorFont { family: "Segoe UI".into(), size_tenths: 180, weight: 700, italic: true };
+    let expected = {
+        let mut store = Store::open(&path).unwrap();
+        let mut existing = window(10, 3);
+        existing.tabs[0].text = "unsaved 🦀".into();
+        existing.tabs[0].dirty = true;
+        store.save_window(&mut existing).unwrap();
+        store.set_font(&font).unwrap();
+        existing
+    };
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE recent_files; PRAGMA user_version=6;").unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.load().unwrap(), vec![expected]);
+    assert_eq!(store.font().unwrap(), font);
+    assert!(store.recent_files().unwrap().is_empty());
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0)).unwrap(), 7);
 }

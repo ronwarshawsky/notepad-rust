@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 mod printing;
+mod print_fields_ui;
+mod recent_ui;
+mod markdown_ui;
 mod spelling_ui;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
@@ -22,12 +25,13 @@ use windows_sys::Win32::{
     Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR},
     Graphics::Gdi::{
         COLOR_WINDOW, InvalidateRect, UpdateWindow, CreateFontW, CreateFontIndirectW, DeleteObject, HFONT, HBRUSH,
-        ClientToScreen, GetDC, ReleaseDC, GetDeviceCaps, GetStockObject, DEFAULT_GUI_FONT, LOGPIXELSY, LOGFONTW,
+        ClientToScreen, ScreenToClient, GetDC, ReleaseDC, GetDeviceCaps, GetStockObject, DEFAULT_GUI_FONT, LOGPIXELSY, LOGFONTW,
         CreateSolidBrush, FillRect, FrameRect, DrawTextW, SetBkColor, SetTextColor, SetBkMode, SaveDC, RestoreDC,
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         DT_SINGLELINE, DT_VCENTER, DT_END_ELLIPSIS, DT_NOPREFIX, TRANSPARENT,
         DEFAULT_CHARSET, CLEARTYPE_QUALITY, FIXED_PITCH, FF_MODERN, FW_NORMAL,
     },
-    System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE, Threading::{CreateMutexW, GetCurrentThreadId}},
+    System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE, Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId}},
     UI::{
         Controls::{Dialogs::*, *},
         Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
@@ -42,6 +46,7 @@ const APP_STATUS_CHANGED: u32 = WM_APP + 3;
 const APP_REFRESH_STATUS: u32 = WM_APP + 4;
 const APP_FONT_CHANGED: u32 = WM_APP + 5;
 const APP_HISTORY_ERROR: u32 = WM_APP + 6;
+const APP_MARKDOWN_CHANGED: u32 = WM_APP + 7;
 // Richedit.h / Commctrl.h edit-control zoom messages.
 const EM_GETZOOM: u32 = WM_USER + 224;
 const EM_SETZOOM: u32 = WM_USER + 225;
@@ -88,6 +93,9 @@ const CMD_EOL_CR: usize = 162;
 const CMD_PRINT: usize = 170;
 const CMD_PAGE_SETUP: usize = 171;
 const CMD_SPELLING: usize = 172;
+const CMD_PRINT_FIELDS: usize = 173;
+const CMD_RECENT_FILES: usize = 174;
+const CMD_MARKDOWN_PREVIEW: usize = 175;
 const EDIT_ID: usize = 201;
 const TAB_ID: usize = 202;
 const STATUS_ID: usize = 203;
@@ -96,6 +104,7 @@ const SEARCH_LIST_ID: usize = 302;
 const SEARCH_COUNT_ID: usize = 303;
 const SEARCH_LABEL_ID: usize = 304;
 const GOTO_EDIT_ID: usize = 401;
+const TAB_DRAG_SCROLL_TIMER: usize = 0x4e52;
 thread_local! {
     static WINDOWS: Cell<usize> = const { Cell::new(0) };
     static HISTORIES: RefCell<HashMap<String, History>> = RefCell::new(HashMap::new());
@@ -122,6 +131,9 @@ struct WindowData {
     document_stats: Cell<DocumentStats>,
     goto: HWND,
     spelling: HWND,
+    print_fields: HWND,
+    recent_files: HWND,
+    markdown_preview: HWND,
     history_text: RefCell<String>,
     history_replaying: Cell<bool>,
     history_selection: Cell<(u32, u32)>,
@@ -132,7 +144,7 @@ struct WindowData {
     edit_operation_depth: Cell<u32>,
 }
 
-struct TabDrag { tab_id: String, x: i32, y: i32, dragging: bool }
+struct TabDrag { tab_id: String, x: i32, y: i32, dragging: bool, scroll: i32 }
 
 #[derive(Clone, Copy)]
 struct DocumentStats { characters: usize, endings: &'static str }
@@ -244,6 +256,9 @@ unsafe fn apply_theme(hwnd: HWND, state: *mut WindowData, theme: Theme) -> bool 
         if !(*state).tabs.is_null() { InvalidateRect((*state).tabs, ptr::null(), 1); }
         if !(*state).status.is_null() { InvalidateRect((*state).status, ptr::null(), 1); }
         if !(*state).spelling.is_null() { PostMessageW((*state).spelling, APP_THEME_CHANGED, 0, 0); }
+        if !(*state).print_fields.is_null() { PostMessageW((*state).print_fields, APP_THEME_CHANGED, 0, 0); }
+        if !(*state).recent_files.is_null() { PostMessageW((*state).recent_files, APP_THEME_CHANGED, 0, 0); }
+        if !(*state).markdown_preview.is_null() { PostMessageW((*state).markdown_preview, APP_THEME_CHANGED, 0, 0); }
         true
     }
 }
@@ -577,7 +592,7 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 let x = (lparam as u16 as i16) as i32;
                 let y = ((lparam >> 16) as u16 as i16) as i32;
-                *(*state).tab_drag.borrow_mut() = Some(TabDrag { tab_id, x, y, dragging: false });
+                *(*state).tab_drag.borrow_mut() = Some(TabDrag { tab_id, x, y, dragging: false, scroll: 0 });
                 SetCapture(hwnd);
                 return result;
             }
@@ -591,10 +606,33 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                     || (y - drag.y).abs() >= (GetSystemMetrics(SM_CYDRAG) / 2).max(1) {
                     drag.dragging = true;
                 }
-                if drag.dragging { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL)); return 0; }
+                if drag.dragging {
+                    let updown = FindWindowExW(hwnd, ptr::null_mut(), wide("msctls_updown32").as_ptr(), ptr::null());
+                    let mut bounds = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut bounds);
+                    let edge = (GetSystemMetrics(SM_CXVSCROLL) * 2).max(1);
+                    let scroll = if updown.is_null() || y < 0 || y >= bounds.bottom || x < 0 || x >= bounds.right { 0 }
+                        else if x < edge { -1 }
+                        else if x >= bounds.right - edge { 1 }
+                        else { 0 };
+                    if scroll != drag.scroll {
+                        drag.scroll = scroll;
+                        if scroll == 0 { KillTimer(hwnd, TAB_DRAG_SCROLL_TIMER); }
+                        else if SetTimer(hwnd, TAB_DRAG_SCROLL_TIMER, 250, None) == 0 { drag.scroll = 0; }
+                    }
+                    SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL));
+                    return 0;
+                }
             }
         }
+        if !state.is_null() && message == WM_TIMER && wparam == TAB_DRAG_SCROLL_TIMER {
+            let direction = (*state).tab_drag.borrow().as_ref().map(|drag| drag.scroll).unwrap_or(0);
+            if direction != 0 { scroll_tabs_during_drag(hwnd, direction); }
+            else { KillTimer(hwnd, TAB_DRAG_SCROLL_TIMER); }
+            return 0;
+        }
         if !state.is_null() && message == WM_LBUTTONUP {
+            KillTimer(hwnd, TAB_DRAG_SCROLL_TIMER);
             let pressed = (*state).pressed_close.borrow_mut().take();
             if let Some(pressed) = pressed {
                 let hit = close_hit(hwnd, lparam);
@@ -625,6 +663,47 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
                                 Err(error) => alert(parent, &format!("Could not reorder the tab: {error}")),
                             }
                         }
+                    } else {
+                        let parent = GetParent(hwnd);
+                        let mut point = windows_sys::Win32::Foundation::POINT {
+                            x: (lparam as u16 as i16) as i32, y: ((lparam >> 16) as u16 as i16) as i32,
+                        };
+                        let mut bounds = std::mem::zeroed();
+                        if ClientToScreen(hwnd, &mut point) == 0 || GetWindowRect(parent, &mut bounds) == 0 {
+                            alert(parent, "Could not determine where to move the tab.");
+                        } else if point.x < bounds.left || point.x >= bounds.right || point.y < bounds.top || point.y >= bounds.bottom {
+                            if let Some((target, insertion)) = transfer_target(parent, state, point) {
+                                let target_state = data(target);
+                                if !target_state.is_null() && persist_edit(parent, state) && persist_edit(target, target_state) {
+                                    let target_id = (*target_state).id.clone();
+                                    let result = (*state).editor.borrow_mut().transfer_tab(&(*state).id, &drag.tab_id, &target_id, insertion);
+                                    match result {
+                                        Ok(source_closed) => {
+                                            render(target, target_state);
+                                            if source_closed { DestroyWindow(parent); }
+                                            else { render(parent, state); }
+                                            SetForegroundWindow(target);
+                                            SetFocus((*target_state).edit);
+                                        }
+                                        Err(error) => alert(parent, &format!("Could not move the tab: {error}")),
+                                    }
+                                }
+                            } else if persist_edit(parent, state) {
+                                let placement = detach_position(state, point);
+                                let result = placement.and_then(|(x, y)| (*state).editor.borrow_mut()
+                                    .detach_tab(&(*state).id, &drag.tab_id, x, y).map_err(|error| error.to_string()));
+                                match result {
+                                    Ok(Some(id)) => {
+                                        render(parent, state);
+                                        if let Err(error) = create_window((*state).editor.clone(), id) {
+                                            alert(parent, &format!("The detached tab was saved but its window could not be displayed: {error}. It will be restored on restart."));
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => alert(parent, &format!("Could not move the tab: {error}")),
+                                }
+                            }
+                        }
                     }
                     return 0;
                 }
@@ -634,6 +713,7 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
             }
         }
         if !state.is_null() && message == WM_CAPTURECHANGED {
+            KillTimer(hwnd, TAB_DRAG_SCROLL_TIMER);
             *(*state).pressed_close.borrow_mut() = None;
             *(*state).tab_drag.borrow_mut() = None;
         }
@@ -643,8 +723,62 @@ unsafe extern "system" fn tab_subclass(hwnd: HWND, message: u32, wparam: WPARAM,
             FillRect(wparam as _, &rect, (*state).brushes[1]);
             return 1;
         }
-        if message == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(tab_subclass), id); }
+        if message == WM_NCDESTROY { KillTimer(hwnd, TAB_DRAG_SCROLL_TIMER); RemoveWindowSubclass(hwnd, Some(tab_subclass), id); }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+unsafe fn scroll_tabs_during_drag(hwnd: HWND, direction: i32) {
+    unsafe {
+        let updown = FindWindowExW(hwnd, ptr::null_mut(), wide("msctls_updown32").as_ptr(), ptr::null());
+        if updown.is_null() { return; }
+        let mut lower = 0i32;
+        let mut upper = 0i32;
+        SendMessageW(updown, UDM_GETRANGE32, &mut lower as *mut _ as usize, &mut upper as *mut _ as isize);
+        let current = SendMessageW(updown, UDM_GETPOS32, 0, 0) as i32;
+        let next = current.saturating_add(direction).clamp(lower.min(upper), lower.max(upper));
+        if next == current || !(0..=u16::MAX as i32).contains(&next) { return; }
+        SendMessageW(updown, UDM_SETPOS32, 0, next as isize);
+        SendMessageW(hwnd, WM_HSCROLL, SB_THUMBPOSITION as usize | ((next as usize) << 16), updown as isize);
+    }
+}
+
+unsafe fn transfer_target(source: HWND, state: *mut WindowData, point: windows_sys::Win32::Foundation::POINT) -> Option<(HWND, usize)> {
+    unsafe {
+        let target = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        if target.is_null() || target == source { return None; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(target, &mut pid);
+        if pid != GetCurrentProcessId() { return None; }
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(target, class.as_mut_ptr(), class.len() as i32);
+        if length <= 0 || String::from_utf16_lossy(&class[..length as usize]) != "RustNotepadWindow" { return None; }
+        let target_state = data(target);
+        if target_state.is_null() || !Rc::ptr_eq(&(*state).editor, &(*target_state).editor) { return None; }
+        let mut bounds = std::mem::zeroed();
+        if GetWindowRect((*target_state).tabs, &mut bounds) == 0 || point.x < bounds.left || point.x >= bounds.right
+            || point.y < bounds.top || point.y >= bounds.bottom { return None; }
+        let mut local = point;
+        if ScreenToClient((*target_state).tabs, &mut local) == 0 { return None; }
+        let mut hit = TCHITTESTINFO { pt: local, flags: 0 };
+        let position = SendMessageW((*target_state).tabs, TCM_HITTEST, 0, &mut hit as *mut _ as isize);
+        let count = SendMessageW((*target_state).tabs, TCM_GETITEMCOUNT, 0, 0);
+        if count < 0 { return None; }
+        Some((target, if position < 0 { count as usize } else { position as usize }))
+    }
+}
+
+unsafe fn detach_position(state: *mut WindowData, point: windows_sys::Win32::Foundation::POINT) -> Result<(i32, i32), String> {
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 { return Err("Could not determine the destination monitor's work area.".into()); }
+        let editor = (*state).editor.borrow();
+        let window = editor.windows().iter().find(|window| window.id == (*state).id).ok_or("The source window is no longer available.")?;
+        let max_x = info.rcWork.right.saturating_sub(window.width).max(info.rcWork.left);
+        let max_y = info.rcWork.bottom.saturating_sub(window.height).max(info.rcWork.top);
+        Ok((point.x.clamp(info.rcWork.left, max_x), point.y.clamp(info.rcWork.top, max_y)))
     }
 }
 
@@ -883,6 +1017,10 @@ unsafe fn run_locked() -> Result<(), String> {
         goto_wc.lpszClassName = goto_class.as_ptr();
         if RegisterClassW(&goto_wc) == 0 { return Err("Could not register the Go To window.".into()); }
         spelling_ui::register(instance)?;
+        print_fields_ui::register(instance)?;
+        printing::register(instance)?;
+        recent_ui::register(instance)?;
+        markdown_ui::register(instance)?;
         let find_message = RegisterWindowMessageW(FINDMSGSTRINGW);
         if find_message == 0 { return Err("Could not register the Find dialog message.".into()); }
         let _ = FIND_MESSAGE.set(find_message);
@@ -980,7 +1118,7 @@ unsafe fn run_locked() -> Result<(), String> {
                 }
                 let mut class = [0u16; 64];
                 let length = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
-                if length > 0 && matches!(String::from_utf16_lossy(&class[..length as usize]).as_str(), "RustNotepadTabSearch" | "RustNotepadGoTo" | "RustNotepadSpelling") {
+                if length > 0 && matches!(String::from_utf16_lossy(&class[..length as usize]).as_str(), "RustNotepadTabSearch" | "RustNotepadGoTo" | "RustNotepadSpelling" | "RustNotepadPrintFields" | "RustNotepadPrintProgress" | "RustNotepadRecentFiles") {
                     if IsDialogMessageW(root, &message) == 0 {
                         TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -995,6 +1133,7 @@ unsafe fn run_locked() -> Result<(), String> {
             DispatchMessageW(&message);
         }
         DestroyAcceleratorTable(accelerator);
+        markdown_ui::uninitialize();
     }
     Ok(())
 }
@@ -1032,6 +1171,9 @@ unsafe fn create_window(editor: SharedEditor, id: String) -> Result<(), String> 
         document_stats: Cell::new(DocumentStats { characters: 0, endings: "No line endings" }),
         goto: ptr::null_mut(),
         spelling: ptr::null_mut(),
+        print_fields: ptr::null_mut(),
+        recent_files: ptr::null_mut(),
+        markdown_preview: ptr::null_mut(),
         history_text: RefCell::new(String::new()),
         history_replaying: Cell::new(false),
         history_selection: Cell::new((0, 0)),
@@ -1100,6 +1242,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             CMD_OPEN_FILE,
             wide("Open file\tCtrl+O").as_ptr(),
         );
+        AppendMenuW(file, MF_STRING, CMD_RECENT_FILES, wide("Recent files…").as_ptr());
         AppendMenuW(file, MF_STRING, CMD_SAVE, wide("Save\tCtrl+S").as_ptr());
         AppendMenuW(
             file,
@@ -1108,6 +1251,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             wide("Save as\tCtrl+Shift+S").as_ptr(),
         );
         AppendMenuW(file, MF_STRING, CMD_PAGE_SETUP, wide("Page setup…").as_ptr());
+        AppendMenuW(file, MF_STRING, CMD_PRINT_FIELDS, wide("Headers and footers…").as_ptr());
         AppendMenuW(file, MF_STRING, CMD_PRINT, wide("Print…\tCtrl+P").as_ptr());
         AppendMenuW(file, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(
@@ -1198,6 +1342,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(view_menu, MF_STRING, CMD_VIEW_ALL_TABS, wide("View All Tabs…").as_ptr());
         AppendMenuW(view_menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(view_menu, MF_STRING, CMD_WORD_WRAP, wide("Word wrap").as_ptr());
+        AppendMenuW(view_menu, MF_STRING, CMD_MARKDOWN_PREVIEW, wide("Markdown preview…").as_ptr());
         AppendMenuW(view_menu, MF_STRING, CMD_STATUS_BAR, wide("Status bar").as_ptr());
         AppendMenuW(view_menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_IN, wide("Zoom in\tCtrl++").as_ptr());
@@ -1388,6 +1533,7 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
         SendMessageW((*state).edit, EM_SETREADONLY, (!exact) as usize, 0);
         SetWindowTextW(hwnd, wide(&format!("{} - NR", titles[active])).as_ptr());
         (*state).loading.set(was_loading);
+        if !(*state).markdown_preview.is_null() { PostMessageW((*state).markdown_preview, APP_MARKDOWN_CHANGED, 0, 0); }
     }
 }
 unsafe fn read_edit(edit: HWND) -> Result<String, &'static str> {
@@ -2158,13 +2304,19 @@ unsafe extern "system" fn window_proc(
                     SetFocus((*state).edit);
                 } else if id == CMD_PAGE_SETUP {
                     if let Err(error) = printing::page_setup(hwnd) { alert(hwnd, &error); }
+                } else if id == CMD_PRINT_FIELDS {
+                    if let Err(error) = print_fields_ui::open(hwnd, state) { alert(hwnd, &error); }
+                } else if id == CMD_RECENT_FILES {
+                    if let Err(error) = recent_ui::open(hwnd, state) { alert(hwnd, &error); }
                 } else if id == CMD_PRINT {
                     if (*state).display_safe.get() && persist_edit(hwnd, state) {
                         let (title, text, font) = {
                             let editor = (*state).editor.borrow();
                             let window = editor.windows().iter().find(|window| window.id == (*state).id).expect("existing window");
                             let tab = &window.tabs[window.active_tab];
-                            (tab_title(tab), tab.text.clone(), editor.font().clone())
+                            let title = tab.path.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned())
+                                .or_else(|| tab.label.clone()).unwrap_or_else(|| "Untitled".into());
+                            (title, tab.text.clone(), editor.font().clone())
                         };
                         let selection = edit_selection((*state).edit);
                         if let Err(error) = printing::print(hwnd, &text, selection, &title, &font) { alert(hwnd, &error); }
@@ -2175,6 +2327,8 @@ unsafe extern "system" fn window_proc(
                             alert(hwnd, &error);
                         }
                     }
+                } else if id == CMD_MARKDOWN_PREVIEW {
+                    if let Err(error) = markdown_ui::open(hwnd, state) { alert(hwnd, &error); }
                 } else if id == CMD_WORD_WRAP {
                     if persist_edit(hwnd, state) {
                         let current = {
@@ -2406,6 +2560,7 @@ unsafe extern "system" fn window_proc(
             APP_SAVE_EDIT => {
                 if !(*state).loading.get() {
                     persist_edit(hwnd, state);
+                    if !(*state).markdown_preview.is_null() { PostMessageW((*state).markdown_preview, APP_MARKDOWN_CHANGED, 0, 0); }
                 }
                 return 0;
             }
@@ -2881,7 +3036,7 @@ unsafe extern "system" fn report_proc(
 unsafe fn choose_file(hwnd: HWND) -> Result<Option<PathBuf>, String> {
     unsafe {
         let mut buffer = vec![0u16; 32768];
-        let filter = wide("Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0");
+        let filter = wide("Text and Markdown files (*.txt;*.md;*.markdown)\0*.txt;*.md;*.markdown\0Text files (*.txt)\0*.txt\0Markdown files (*.md;*.markdown)\0*.md;*.markdown\0All files (*.*)\0*.*\0");
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = hwnd;
@@ -2952,6 +3107,7 @@ unsafe fn save_current(hwnd: HWND, state: *mut WindowData, force_save_as: bool) 
         match result {
             Ok(warning) => {
                 refresh_titles(hwnd, state);
+                if !(*state).markdown_preview.is_null() { PostMessageW((*state).markdown_preview, APP_MARKDOWN_CHANGED, 0, 0); }
                 if let Some(warning) = warning {
                     MessageBoxW(
                         hwnd,
@@ -3002,11 +3158,34 @@ unsafe fn refresh_titles(hwnd: HWND, state: *mut WindowData) {
     }
 }
 
+unsafe extern "system" fn save_file_hook(hwnd: HWND, msg: u32, _: WPARAM, lparam: LPARAM) -> usize {
+    unsafe {
+        if msg == WM_NOTIFY && lparam != 0 {
+            let notification = &*(lparam as *const OFNOTIFYW);
+            if notification.hdr.code == CDN_TYPECHANGE && !notification.lpOFN.is_null() {
+                let extension = if (*notification.lpOFN).nFilterIndex == 2 { "md" } else { "txt" };
+                SendMessageW(GetParent(hwnd), CDM_SETDEFEXT, 0, wide(extension).as_ptr() as isize);
+            }
+        }
+        0
+    }
+}
+
 unsafe fn choose_save_file(hwnd: HWND) -> Result<Option<PathBuf>, String> {
     unsafe {
         let mut buffer = vec![0u16; 32768];
-        let filter = wide("Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0");
-        let default_extension = wide("txt");
+        let filter = wide("Text files (*.txt)\0*.txt\0Markdown files (*.md;*.markdown)\0*.md;*.markdown\0All files (*.*)\0*.*\0");
+        let state = data(hwnd);
+        let markdown = if state.is_null() { false } else {
+            let editor = (*state).editor.borrow();
+            editor.windows().iter().find(|window| window.id == (*state).id)
+                .and_then(|window| window.tabs.get(window.active_tab))
+                .and_then(|tab| tab.path.as_ref())
+                .and_then(|path| path.extension())
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown"))
+        };
+        let default_extension = wide(if markdown { "md" } else { "txt" });
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = hwnd;
@@ -3014,7 +3193,9 @@ unsafe fn choose_save_file(hwnd: HWND) -> Result<Option<PathBuf>, String> {
         dialog.lpstrFile = buffer.as_mut_ptr();
         dialog.nMaxFile = buffer.len() as u32;
         dialog.lpstrDefExt = default_extension.as_ptr();
-        dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        dialog.nFilterIndex = if markdown { 2 } else { 1 };
+        dialog.lpfnHook = Some(save_file_hook);
+        dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_ENABLEHOOK;
         if GetSaveFileNameW(&mut dialog) == 0 {
             let error = CommDlgExtendedError();
             if error == 0 {

@@ -6,6 +6,11 @@ use windows_sys::Win32::{
 };
 
 pub fn local_datetime() -> Result<String, &'static str> {
+    let (time, date) = local_time_and_date()?;
+    Ok(format!("{time} {date}"))
+}
+
+pub fn local_time_and_date() -> Result<(String, String), &'static str> {
     unsafe {
         let mut now = std::mem::zeroed();
         GetLocalTime(&mut now);
@@ -18,7 +23,7 @@ pub fn local_datetime() -> Result<String, &'static str> {
             || GetDateFormatEx(ptr::null(), DATE_SHORTDATE, &now, ptr::null(), date.as_mut_ptr(), date_len, ptr::null()) != date_len {
             return Err("Could not format the local time and date.");
         }
-        Ok(format!("{} {}", String::from_utf16(&time[..time.len() - 1]).map_err(|_| "Invalid local time")?,
+        Ok((String::from_utf16(&time[..time.len() - 1]).map_err(|_| "Invalid local time")?,
             String::from_utf16(&date[..date.len() - 1]).map_err(|_| "Invalid local date")?))
     }
 }

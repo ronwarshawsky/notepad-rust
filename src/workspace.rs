@@ -75,7 +75,7 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 6 {
+        if version > 7 {
             return Err(StoreError::Invalid(
                 "session database was created by a newer version",
             ));
@@ -100,6 +100,9 @@ impl Store {
         if version <= 5 {
             tx.execute_batch("ALTER TABLE app_settings ADD COLUMN font_family TEXT NOT NULL DEFAULT 'Consolas'; ALTER TABLE app_settings ADD COLUMN font_size INTEGER NOT NULL DEFAULT 120 CHECK(font_size > 0); ALTER TABLE app_settings ADD COLUMN font_weight INTEGER NOT NULL DEFAULT 400 CHECK(font_weight BETWEEN 0 AND 1000); ALTER TABLE app_settings ADD COLUMN font_italic INTEGER NOT NULL DEFAULT 0 CHECK(font_italic IN (0,1)); PRAGMA user_version=6;")?;
         }
+        if version <= 6 {
+            tx.execute_batch("CREATE TABLE recent_files(path BLOB PRIMARY KEY NOT NULL, last_used INTEGER NOT NULL CHECK(last_used > 0)); PRAGMA user_version=7;")?;
+        }
         tx.commit()?;
         Ok(Self { conn })
     }
@@ -107,6 +110,29 @@ impl Store {
     pub fn theme(&self) -> Result<Theme, StoreError> {
         let value = self.conn.query_row("SELECT theme FROM app_settings WHERE id=1", [], |row| row.get(0))?;
         Theme::from_code(value).ok_or(StoreError::Invalid("invalid theme setting"))
+    }
+
+    /// Return only paths the user opened or saved through NR, most recent first.
+    pub fn recent_files(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let mut statement = self.conn.prepare("SELECT path FROM recent_files ORDER BY last_used DESC, rowid DESC")?;
+        let mut rows = statement.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            if bytes.is_empty() || bytes.len() % 2 != 0 { return Err(StoreError::Invalid("recent files contain an invalid path")); }
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|value| u16::from_le_bytes([value[0], value[1]])).collect();
+            paths.push(PathBuf::from(std::ffi::OsString::from_wide(&units)));
+        }
+        Ok(paths)
+    }
+
+    pub fn remove_recent_file(&mut self, path: &Path) -> Result<bool, StoreError> {
+        Ok(self.conn.execute("DELETE FROM recent_files WHERE path=?1", [path_bytes(path)?])? != 0)
+    }
+
+    pub fn clear_recent_files(&mut self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM recent_files", [])?;
+        Ok(())
     }
 
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), StoreError> {
@@ -157,6 +183,10 @@ impl Store {
     /// revision 0; existing windows must carry the revision last read/saved.
     /// A stale writer never overwrites newer data.
     pub fn save_window(&mut self, window: &mut Window) -> Result<(), StoreError> {
+        self.save_window_with_recent(window, None)
+    }
+
+    pub(crate) fn save_window_with_recent(&mut self, window: &mut Window, recent: Option<&Path>) -> Result<(), StoreError> {
         if window.id.is_empty()
             || window.tabs.is_empty()
             || window.active_tab >= window.tabs.len()
@@ -211,6 +241,7 @@ impl Store {
                 ])?;
             }
         }
+        if let Some(path) = recent { record_recent(&tx, path)?; }
         tx.commit()?;
         window.revision = next;
         Ok(())
@@ -250,6 +281,16 @@ impl Store {
         revision: &mut i64,
         tab: &Tab,
     ) -> Result<(), StoreError> {
+        self.save_tab_with_recent(window_id, revision, tab, None)
+    }
+
+    pub(crate) fn save_tab_with_recent(
+        &mut self,
+        window_id: &str,
+        revision: &mut i64,
+        tab: &Tab,
+        recent: Option<&Path>,
+    ) -> Result<(), StoreError> {
         if tab.id.is_empty() {
             return Err(StoreError::Invalid("invalid tab state"));
         }
@@ -275,6 +316,7 @@ impl Store {
         if tx.execute("UPDATE tabs SET path=?1, text=?2, encoding=?3, dirty=?4, selection_start=?5, selection_end=?6, baseline=?7, label=?8 WHERE window_id=?9 AND id=?10", params![path, tab.text, encoding_code(tab.encoding), tab.dirty, tab.selection_start, tab.selection_end, tab.baseline.as_ref().map(|v| &v[..]), tab.label, window_id, tab.id])? != 1 {
             return Err(StoreError::Invalid("tab is not part of the window"));
         }
+        if let Some(path) = recent { record_recent(&tx, path)?; }
         tx.commit()?;
         *revision = next;
         Ok(())
@@ -343,6 +385,48 @@ impl Store {
                 params![(index - 1) as i64, source.id, index as i64, source.tabs[index].id])? != 1 {
                 return Err(StoreError::Conflict);
             }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Transfer a tab between existing windows atomically; remove an empty source.
+    pub fn transfer_tab(&mut self, source: &Window, position: usize, destination: &Window, insertion: usize, remaining_active: usize) -> Result<(), StoreError> {
+        if source.id == destination.id || source.tabs.is_empty() || destination.tabs.is_empty()
+            || position >= source.tabs.len() || source.active_tab >= source.tabs.len()
+            || destination.active_tab >= destination.tabs.len() || insertion > destination.tabs.len()
+            || (source.tabs.len() > 1 && remaining_active >= source.tabs.len() - 1) {
+            return Err(StoreError::Invalid("invalid tab transfer"));
+        }
+        let source_next = source.revision.checked_add(1).ok_or(StoreError::Invalid("window revision overflow"))?;
+        let destination_next = destination.revision.checked_add(1).ok_or(StoreError::Invalid("window revision overflow"))?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE windows SET revision=?1, active_tab=?2 WHERE id=?3 AND revision=?4",
+            params![source_next, remaining_active as i64, source.id, source.revision])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        if tx.execute("UPDATE windows SET revision=?1, active_tab=?2 WHERE id=?3 AND revision=?4",
+            params![destination_next, insertion as i64, destination.id, destination.revision])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        for index in (insertion..destination.tabs.len()).rev() {
+            if tx.execute("UPDATE tabs SET position=?1 WHERE window_id=?2 AND position=?3 AND id=?4",
+                params![(index + 1) as i64, destination.id, index as i64, destination.tabs[index].id])? != 1 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        if tx.execute("UPDATE tabs SET window_id=?1, position=?2 WHERE window_id=?3 AND position=?4 AND id=?5",
+            params![destination.id, insertion as i64, source.id, position as i64, source.tabs[position].id])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        for index in position + 1..source.tabs.len() {
+            if tx.execute("UPDATE tabs SET position=?1 WHERE window_id=?2 AND position=?3 AND id=?4",
+                params![(index - 1) as i64, source.id, index as i64, source.tabs[index].id])? != 1 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        if source.tabs.len() == 1 && tx.execute("DELETE FROM windows WHERE id=?1 AND revision=?2", params![source.id, source_next])? != 1 {
+            return Err(StoreError::Conflict);
         }
         tx.commit()?;
         Ok(())
@@ -428,6 +512,19 @@ impl Store {
         }
         Ok(windows)
     }
+}
+
+fn path_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let bytes: Vec<u8> = path.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect();
+    if bytes.is_empty() { return Err(StoreError::Invalid("recent file path is empty")); }
+    Ok(bytes)
+}
+
+fn record_recent(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<(), StoreError> {
+    let current: i64 = tx.query_row("SELECT COALESCE(MAX(last_used), 0) FROM recent_files", [], |row| row.get(0))?;
+    let next = current.checked_add(1).ok_or(StoreError::Invalid("recent file order overflow"))?;
+    tx.execute("INSERT INTO recent_files(path, last_used) VALUES(?1, ?2) ON CONFLICT(path) DO UPDATE SET last_used=excluded.last_used", params![path_bytes(path)?, next])?;
+    Ok(())
 }
 
 fn encoding_code(encoding: Encoding) -> i64 {

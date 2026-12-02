@@ -114,6 +114,10 @@ impl Editor {
         &self.windows
     }
 
+    pub fn recent_files(&self) -> Result<Vec<std::path::PathBuf>, EditorError> { Ok(self.store.recent_files()?) }
+    pub fn remove_recent_file(&mut self, path: &Path) -> Result<bool, EditorError> { Ok(self.store.remove_recent_file(path)?) }
+    pub fn clear_recent_files(&mut self) -> Result<(), EditorError> { Ok(self.store.clear_recent_files()?) }
+
     /// Keep the active tab in the existing window and move each other tab to
     /// a new window, preserving their identities, contents and file baselines.
     pub fn split_tabs(&mut self, window_id: &str) -> Result<Vec<String>, EditorError> {
@@ -214,6 +218,34 @@ impl Editor {
         Ok(Some(id))
     }
 
+    /// Transfer a tab into another existing window; return whether the source closed.
+    pub fn transfer_tab(&mut self, source_id: &str, tab_id: &str, destination_id: &str, insertion: usize) -> Result<bool, EditorError> {
+        let source_index = self.index(source_id)?;
+        let destination_index = self.index(destination_id)?;
+        if source_index == destination_index { return Err(EditorError::WindowNotFound); }
+        let source = &self.windows[source_index];
+        let destination = &self.windows[destination_index];
+        let position = source.tabs.iter().position(|tab| tab.id == tab_id).ok_or(EditorError::TabNotFound)?;
+        if insertion > destination.tabs.len() { return Err(EditorError::TabNotFound); }
+        let remaining_active = if source.tabs.len() == 1 { 0 }
+            else if source.active_tab == position { position.min(source.tabs.len() - 2) }
+            else if source.active_tab > position { source.active_tab - 1 }
+            else { source.active_tab };
+        self.store.transfer_tab(source, position, destination, insertion, remaining_active)?;
+        let moved = self.windows[source_index].tabs.remove(position);
+        let source_closed = self.windows[source_index].tabs.is_empty();
+        if source_closed { self.windows.remove(source_index); }
+        else {
+            self.windows[source_index].active_tab = remaining_active;
+            self.windows[source_index].revision += 1;
+        }
+        let destination_index = self.index(destination_id)?;
+        self.windows[destination_index].tabs.insert(insertion, moved);
+        self.windows[destination_index].active_tab = insertion;
+        self.windows[destination_index].revision += 1;
+        Ok(source_closed)
+    }
+
     /// Open a real file in a new tab without changing the source file. An
     /// unsupported encoding or embedded NUL is reported before session writes.
     pub fn open_file(&mut self, window_id: &str, path: &Path) -> Result<&Tab, EditorError> {
@@ -246,7 +278,7 @@ impl Editor {
             selection_end: selection,
         });
         window.active_tab = window.tabs.len() - 1;
-        self.store.save_window(&mut window)?;
+        self.store.save_window_with_recent(&mut window, Some(path))?;
         self.windows[index] = window;
         Ok(self.windows[index]
             .tabs
@@ -463,7 +495,7 @@ impl Editor {
         tab.baseline = Some(outcome.digest);
         tab.dirty = false;
         let window = &mut self.windows[index];
-        if let Err(error) = self.store.save_tab(&window.id, &mut window.revision, &tab) {
+        if let Err(error) = self.store.save_tab_with_recent(&window.id, &mut window.revision, &tab, tab.path.as_deref()) {
             return Err(EditorError::SessionAfterSave {
                 error,
                 warning: outcome.warning,

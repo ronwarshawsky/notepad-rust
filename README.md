@@ -1,21 +1,80 @@
-# Rust Notepad: work in progress
+# NR — Rust Notepad
 
-Licensed under the MIT License; see [LICENSE](LICENSE). Adapted Notepad Manager code retains its own MIT copyright and permission notice in [NOTEPAD-MANAGER-LICENSE](NOTEPAD-MANAGER-LICENSE).
+A Windows text editor built in Rust for working with many notes, tabs, and windows. NR keeps its own session so you can return to your open work, including unsaved text.
 
-This project is not yet a replacement for Microsoft Notepad. A development executable can open windows and tabs, accept text, and reopen its own stored session; it can open and save UTF-8 and UTF-16 files, but does not yet cover all Notepad options or verified concurrent Microsoft Notepad cache writing. Sign-in startup is available as an explicit per-user setting; it is not enabled automatically. Its import command is a best-effort, read-only copy of recoverable Microsoft Notepad session records. Replacing symbolic links or files with multiple hard links is currently refused; Save As can write to a different path. Do not rely on it as the only means of recovering important text.
+> **Development software:** NR is a work in progress, not yet a full replacement for Windows Notepad. Keep independent backups of important text. See [current limitations](#current-limitations).
 
-The library reads observed Microsoft Notepad TabState and WindowState records and identifies some checksum-verified historical Notepad Manager backups. The import command creates independent NR windows for recoverable entries and opens an issue report; it opens checksum-verified historical backup candidates as separately labeled unsaved tabs and does not import unreferenced records. Historical candidates may not contain the latest text. For clean saved-file tabs with no cached content, it reads the current source file and reports that the earlier file content is unverified. A separate optional command imports older Notepad Manager text backups as labeled unsaved copies. A live check found 225 readable legacy backups, but their filenames do not identify the six missing tabs, so no match or recovery is claimed. The scanner is read-only and its view is not transactional while Notepad is running. Some records in the current profile are missing or damaged, and a historical backup does not prove it contains the latest text. The Notepad cache format and concurrent-write protocol are not completely established; the library does not write or delete Notepad records. Empty primary entries are excluded from results only when the parsed content is empty and no nonempty or unreadable companion exists. Some such entries remain referenced by window state. Zero-byte companion or window slots are not treated as disposable notes.
+![NR showing a sample session with several tabs in the light theme](docs/screenshots/nr-light.png)
 
-The independent session-store component uses SQLite transactions, full-synchronous WAL commits and revision checks to preserve windows and tabs and reject stale writers. Focused filesystem integration tests cover 100 windows with 100 tabs each, concurrent initialization, rollback, stale-writer rejection, individual edits and a committed write followed by process exit. A background desktop check typed text into two tabs and another window and confirmed their content after reopening the development executable. A separate background runtime test opened 100 windows with 100 tabs each twice, checking each active tab; after suppressing repeated tab-control redraws, both launches reached 100 inspected windows in about 3.5 seconds each on this background desktop (a synthetic workload, not a general performance guarantee). Moving a window and reopening its stored position was also checked. A separate desktop check imported a Notepad-format fixture, displayed an issue report, and reopened its recovered text. Other desktop checks used the real Open and Save As dialogs, verified file contents, rejected an external modification, and exercised saving or discarding before closing a tab. Opening and editing without saving left the source-file hash unchanged. A read-only live profile check imported 411 tab entries into a temporary database: 271 represented current source-file contents, three were labeled historical candidates, and six references were missing. This count is a snapshot and may change. In a separate background-desktop test, that real profile was imported into a temporary database; 146 imported windows plus the initial blank window reopened after forced process termination. The active text in each of the 147 windows matched its stored copy by hash. Inactive tabs were not individually checked through the UI, and the temporary database was removed. The startup setting was tested by creating a temporary per-user Run entry, launching its exact command, verifying the restored session, and removing the entry; an actual Windows sign-in or shutdown was not tested. One background input sample was observed in the database about 0.41 seconds after typing began and survived forced termination and relaunch. These checks do not establish full editor behavior, large-session interactive performance, a general one-second persistence guarantee, machine power-loss behavior, or interoperability with Microsoft Notepad's writer.
+## What you can do
 
-The Windows edit control is configured to display CRLF, LF, CR, and mixed line endings without normalizing the stored text. The real desktop test checks line counts, edits and saves actual temporary files, and verifies their contents and display after restart. The corrected common-controls build reopened the synthetic 100-window, 100-tab workload in about 5.5 seconds per launch in one background test; the earlier 3.5-second measurements above were from the build before this correction.
+- **Keep working across restarts.** NR stores windows, tabs, and their text in its own SQLite session. Starting NR reopens the stored session.
+- **Organize notes.** Open multiple tabs per window, use the close button on a tab, or choose **File → Split tabs into windows**. Unsaved tabs prompt before saving or discarding on close.
+- **Find a tab.** Choose **View → View All Tabs…** to search across the NR session. Double-click a result to open its window and select the tab.
+- **Move tabs.** Drag a tab onto another tab to reorder it, onto another NR window's tab strip to move it there, or outside its window to create a separate window. Hold the drag near an edge to scroll overflowing tabs. Its position and content are saved with the session.
+- **Find and replace text.** Use **Edit → Find** (`Ctrl+F`) or **Replace** (`Ctrl+H`); `F3` and `Shift+F3` move between matches.
+- **Check spelling.** Use **Edit → Check spelling…** to review the document with an installed Windows language provider, review suggestions, skip a word, or enter a replacement. This is an on-demand check; automatic underlining and autocorrect are not yet available.
+- **Jump to a line.** Use **Edit → Go to line** (`Ctrl+G`) to navigate to a logical document line.
+- **Insert the time and date.** Use **Edit → Time/date** (`F5`) to insert the current local time and date at the selection. Opening a file whose first line is `.LOG` appends a timestamp in the editor; save the tab to write it to the file.
+- **Undo and redo.** Use `Ctrl+Z` and `Ctrl+Y` for per-tab editing history. History is kept in memory while NR is running; document contents remain in the recovery session across restarts.
+- **Make the editor comfortable.** Choose a white, black, or gray theme and a font; toggle word wrap and the status bar; and zoom with **Ctrl++**, **Ctrl+-**, or **Ctrl+mouse wheel**.
+- **Work with text files.** Open and save UTF-8 and UTF-16 files. The editor supports CRLF, LF, CR, and mixed line endings, with explicit conversion under **Edit → Convert line endings**.
+- **Preview Markdown.** Choose **View → Markdown preview…** to render the current tab in a separate window while editing its source. The preview supports CommonMark, tables, task lists, strikethrough, footnotes, and relative local images in saved files. It follows the selected theme and opens clicked web links in your default browser.
+- **Reopen recent files.** Choose **File → Recent files…** to search, open, or remove paths from NR's history. Clearing the history does not delete files or open tabs.
+- **Print notes.** Use **File → Print** (`Ctrl+P`), **Page setup**, and **Headers and footers** for printer, paper, orientation, margins, selection, page ranges, and printed page fields. A progress window lets you request cancellation while a job is being prepared or spooled; the printer or driver determines when that request can take effect.
+- **Import recoverable notes.** Copy available Microsoft Notepad session records or older Notepad Manager backups into NR without writing to the original Notepad cache. Import results include a report; not all records are recoverable.
 
-File > Split tabs into windows retains the active tab in the current window and moves each other tab to a new window in one session transaction. View > Zoom in/out, Ctrl++/Ctrl+-, and Ctrl+mouse wheel change the editor's zoom. Zoom is currently per window and resets when the window is reopened.
+![NR displaying the same sample session in the dark theme](docs/screenshots/nr-dark.png)
 
-View > Word wrap switches wrapping for the current window and remembers that choice; windows created by splitting tabs inherit it. View > Status bar shows or hides the caret's logical line and column across NR windows and remembers that choice. Columns count Unicode scalar values, and visual wrapping does not change the document's line endings or logical line numbers.
+*Light and dark theme screenshots use sample text. Theme selection is under **Settings → Theme**.*
 
-Settings > Theme selects white, black, or gray across NR windows and persists the choice. Tabs have contrasting borders and show their full title on hover. The title bar uses the selected colors on Windows 11; native menus, dialogs, and scrollbars follow Windows colors. A focused runtime test also verifies that typing after creating or switching tabs is committed before a forced process exit.
+## Get started
 
-Each tab has a close button; unsaved tabs prompt before saving or discarding. View > View All Tabs opens a searchable list across the NR session, and double-clicking a result selects it in its window, reopening a closed session window when necessary. One background runtime test listed and filtered 10,000 synthetic tabs in under one second on this workstation; this is not a general performance guarantee.
+NR currently builds from source on Windows. Install a Windows Rust toolchain and build from the repository root:
 
-The examined Microsoft Notepad package is 11.2609.11.0, executable SHA-256 9e72114b5cc0a587cea8a8336f15b17fe321bd026fb96a12aa6ac4ab6f52065c. REA evidence is retained locally in .rea-analysis/notepad-evidence.json. Static analysis does not establish the full cache-writing or coordination protocol. The cache parser includes code adapted from Notepad Manager; see NOTEPAD-MANAGER-LICENSE.
+```powershell
+cargo build --release
+```
+
+Run `target\release\rust-notepad.exe`, or build and start it with:
+
+```powershell
+cargo run --release
+```
+
+The default session database is `%LOCALAPPDATA%\RustNotepad\session.sqlite`. **Settings → Start NR when I sign in** is optional and is off unless enabled. NR stores its session independently of Microsoft Notepad.
+
+## Everyday controls
+
+| Action | Where to find it |
+| --- | --- |
+| New tab / window | **File → New tab** (`Ctrl+T`) / **New window** (`Ctrl+N`) |
+| Open / save | **File → Open** (`Ctrl+O`) / **Save** (`Ctrl+S`) |
+| Recent files | **File → Recent files…** |
+| Markdown preview | **View → Markdown preview…** |
+| Search open and stored tabs | **View → View All Tabs…** |
+| Find / replace document text | **Edit → Find** (`Ctrl+F`) / **Replace** (`Ctrl+H`) |
+| Split tabs into separate windows | **File → Split tabs into windows** |
+| Word wrap / status bar | **View → Word wrap** / **Status bar** |
+| Theme / font | **Settings → Theme** / **Font…** |
+| Zoom | **View → Zoom in/out**, `Ctrl++`, `Ctrl+-`, or `Ctrl+mouse wheel`; `Ctrl+0` restores 100% |
+
+Word wrap is remembered per window; windows created by splitting tabs inherit it. The status bar setting applies across NR windows. It shows logical line and column numbers, character and selection counts, detected line endings, encoding, and zoom. Wrapped visual lines do not change logical line numbers. Columns and character counts use Unicode scalar values. Zoom is per window and resets when the window is reopened; the selected font applies across windows and is remembered.
+
+## Scalability and performance
+
+In one background-desktop run on the development workstation, a debug build of NR reopened a synthetic session of **100 windows with 100 tabs each** and inspected each window's active tab in approximately **5.0 seconds** on the first launch and **5.5 seconds** after restart. Listing, filtering, and opening a result among the 10,000 tabs took approximately **0.94 seconds** in that run. Each synthetic tab contained a short text label. These are single-run observations, not general performance guarantees. Inactive tab contents were not individually checked through the UI in that test. The test is in [gui_runtime.rs](tests/gui_runtime.rs).
+
+**A matched comparison with Windows Notepad has not yet been performed.** No claim is made that NR is faster, more scalable, or uses less CPU or memory than Notepad. A useful comparison should use the same Windows version, hardware, document contents, number of windows and tabs, and startup state; record app versions and configuration; repeat each run; and report startup and recovery times, responsiveness, CPU, memory, and whether all expected content was restored.
+
+## Current limitations
+
+- NR does not yet support every Windows Notepad option or establish compatibility with Notepad's concurrent cache-writing protocol.
+- Markdown preview requires the Microsoft Edge WebView2 Runtime. Raw HTML is shown as text, and remote images are not loaded. The editor works with Markdown source; it does not provide a formatted editing toolbar.
+- Notepad session import is a best-effort, read-only snapshot. Records may be missing, damaged, or changing while Notepad is running. Historical backup candidates may not contain the latest text; a clean saved-file tab without cached content is imported from the current file, not a verified historical copy.
+- Saving over symbolic links or files with multiple hard links is refused; **Save as** can write to a different path.
+- Testing does not establish behavior after power loss, a general persistence-time guarantee, or performance for every workload. See the [validation history](docs/validation-history.md) for the scope of earlier checks.
+
+## License
+
+NR is licensed under the [MIT License](LICENSE). Adapted Notepad Manager code retains its separate MIT copyright and permission notice in [NOTEPAD-MANAGER-LICENSE](NOTEPAD-MANAGER-LICENSE).

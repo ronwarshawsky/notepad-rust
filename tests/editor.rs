@@ -2,6 +2,163 @@ use rust_notepad::editor::{Editor, EditorError};
 
 #[test]
 #[ntest::timeout(15000)]
+fn reordering_tabs_preserves_selection_and_rejects_stale_session_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reorder.sqlite");
+    let mut editor = Editor::open(&path).unwrap();
+    let window = editor.new_window().unwrap();
+    let id = window.id.clone();
+    let first = window.tabs[0].id.clone();
+    editor.edit(&id, &first, "first 🦀".into(), 2, 2).unwrap();
+    let second = editor.add_tab(&id).unwrap().id.clone();
+    editor.edit(&id, &second, "second".into(), 0, 0).unwrap();
+    let third = editor.add_tab(&id).unwrap().id.clone();
+    editor.edit(&id, &third, "third".into(), 0, 0).unwrap();
+    editor.select_tab(&id, &second).unwrap();
+    let mut stale = Editor::open(&path).unwrap();
+    editor.reorder_tab(&id, &first, 2).unwrap();
+    assert_eq!(editor.windows()[0].tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(), vec![second.as_str(), third.as_str(), first.as_str()]);
+    assert_eq!(editor.windows()[0].tabs[editor.windows()[0].active_tab].id, second);
+    assert!(stale.reorder_tab(&id, &third, 0).is_err());
+    assert_eq!(stale.windows()[0].tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(), vec![first.as_str(), second.as_str(), third.as_str()]);
+    drop(stale); drop(editor);
+    let restored = Editor::open(&path).unwrap();
+    assert_eq!(restored.windows()[0].tabs.iter().map(|tab| tab.text.as_str()).collect::<Vec<_>>(), vec!["second", "third", "first 🦀"]);
+    assert_eq!(restored.windows()[0].tabs[restored.windows()[0].active_tab].id, second);
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn detaching_any_tab_is_atomic_and_preserves_unsaved_content() {
+    for position in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detach.sqlite");
+        let mut editor = Editor::open(&path).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone();
+        let first = window.tabs[0].id.clone();
+        editor.edit(&id, &first, "first 🦀".into(), 2, 2).unwrap();
+        let second = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &second, "second".into(), 0, 0).unwrap();
+        let third = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &third, "third".into(), 0, 0).unwrap();
+        editor.select_tab(&id, &second).unwrap();
+        let ids = [first.clone(), second.clone(), third.clone()];
+        let mut stale = Editor::open(&path).unwrap();
+        let detached_id = editor.detach_tab(&id, &ids[position], 700, 200).unwrap().unwrap();
+        assert!(stale.detach_tab(&id, &ids[position], 700, 200).is_err());
+        assert_eq!(stale.windows().len(), 1);
+        assert_eq!(stale.windows()[0].tabs.len(), 3);
+        drop(stale); drop(editor);
+        let restored = Editor::open(&path).unwrap();
+        let source = restored.windows().iter().find(|window| window.id == id).unwrap();
+        let destination = restored.windows().iter().find(|window| window.id == detached_id).unwrap();
+        assert_eq!(source.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(),
+            ids.iter().enumerate().filter(|(i, _)| *i != position).map(|(_, id)| id.as_str()).collect::<Vec<_>>());
+        assert_eq!(destination.tabs[0].id, ids[position]);
+        assert!(destination.tabs[0].dirty);
+        assert_eq!(destination.tabs[0].text, ["first 🦀", "second", "third"][position]);
+        assert_eq!((destination.x, destination.y), (700, 200));
+        if position != 1 { assert_eq!(source.tabs[source.active_tab].id, second); }
+    }
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn transferring_tabs_between_windows_checks_both_revisions_and_closes_empty_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transfer.sqlite");
+    let mut editor = Editor::open(&path).unwrap();
+    let source = editor.new_window().unwrap();
+    let source_id = source.id.clone(); let first = source.tabs[0].id.clone();
+    editor.edit(&source_id, &first, "source 🦀".into(), 2, 2).unwrap();
+    let second = editor.add_tab(&source_id).unwrap().id.clone();
+    editor.edit(&source_id, &second, "second".into(), 0, 0).unwrap();
+    let destination = editor.new_window().unwrap();
+    let destination_id = destination.id.clone(); let existing = destination.tabs[0].id.clone();
+    editor.edit(&destination_id, &existing, "destination".into(), 0, 0).unwrap();
+    let mut stale = Editor::open(&path).unwrap();
+    editor.edit(&destination_id, &existing, "destination updated".into(), 0, 0).unwrap();
+    assert!(stale.transfer_tab(&source_id, &first, &destination_id, 0).is_err());
+    let unchanged = Editor::open(&path).unwrap();
+    assert_eq!(unchanged.windows().iter().find(|w| w.id == source_id).unwrap().tabs.len(), 2);
+    assert_eq!(unchanged.windows().iter().find(|w| w.id == destination_id).unwrap().tabs[0].text, "destination updated");
+    drop(unchanged); drop(stale);
+    assert!(!editor.transfer_tab(&source_id, &first, &destination_id, 0).unwrap());
+    assert_eq!(editor.windows().iter().find(|w| w.id == source_id).unwrap().tabs[0].id, second);
+    let destination = editor.windows().iter().find(|w| w.id == destination_id).unwrap();
+    assert_eq!(destination.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(), vec![first.as_str(), existing.as_str()]);
+    assert_eq!(destination.tabs[destination.active_tab].id, first);
+    assert!(editor.transfer_tab(&source_id, &second, &destination_id, 2).unwrap());
+    drop(editor);
+    let restored = Editor::open(&path).unwrap();
+    assert_eq!(restored.windows().len(), 1);
+    let destination = &restored.windows()[0];
+    assert_eq!(destination.id, destination_id);
+    assert_eq!(destination.tabs.iter().map(|tab| tab.text.as_str()).collect::<Vec<_>>(), vec!["source 🦀", "destination updated", "second"]);
+    assert_eq!(destination.tabs[destination.active_tab].id, second);
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn recent_files_follow_real_open_and_save_without_deleting_source_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("recent.sqlite");
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("тест.txt");
+    let saved = dir.path().join("saved.txt");
+    let stale_file = dir.path().join("stale.txt");
+    std::fs::write(&first, "first").unwrap();
+    std::fs::write(&second, "второй").unwrap();
+    std::fs::write(&stale_file, "stale").unwrap();
+    let mut editor = Editor::open(&db).unwrap();
+    let window = editor.new_window().unwrap().id.clone();
+    editor.open_file(&window, &first).unwrap();
+    editor.open_file(&window, &second).unwrap();
+    editor.open_file(&window, &first).unwrap();
+    assert_eq!(editor.recent_files().unwrap(), vec![first.clone(), second.clone()]);
+    let mut stale = Editor::open(&db).unwrap();
+    let tab = editor.add_tab(&window).unwrap().id.clone();
+    editor.edit(&window, &tab, "saved content".into(), 0, 0).unwrap();
+    editor.save_as(&window, &tab, &saved, false).unwrap();
+    assert!(stale.open_file(&window, &stale_file).is_err());
+    assert_eq!(editor.recent_files().unwrap(), vec![saved.clone(), first.clone(), second.clone()]);
+    drop(stale); drop(editor);
+    let mut editor = Editor::open(&db).unwrap();
+    assert_eq!(editor.recent_files().unwrap(), vec![saved.clone(), first.clone(), second.clone()]);
+    let tabs_before = editor.windows()[0].tabs.clone();
+    assert!(editor.remove_recent_file(&second).unwrap());
+    assert!(!editor.remove_recent_file(&second).unwrap());
+    editor.clear_recent_files().unwrap();
+    assert!(editor.recent_files().unwrap().is_empty());
+    assert_eq!(editor.windows()[0].tabs, tabs_before);
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "второй");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved content");
+}
+
+#[test]
+#[ntest::timeout(15000)]
+fn undo_to_saved_bytes_can_clear_dirty_without_changing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.sqlite");
+    let file = dir.path().join("saved.txt");
+    std::fs::write(&file, "saved\r\n🦀").unwrap();
+    let mut editor = Editor::open(&path).unwrap();
+    let window = editor.new_window().unwrap().id.clone();
+    let tab = editor.open_file(&window, &file).unwrap().id.clone();
+    editor.edit(&window, &tab, "different".into(), 0, 0).unwrap();
+    assert!(!editor.mark_clean_if_matches_saved(&window, &tab).unwrap());
+    editor.edit(&window, &tab, "saved\r\n🦀".into(), 0, 0).unwrap();
+    assert!(editor.mark_clean_if_matches_saved(&window, &tab).unwrap());
+    assert!(!editor.windows()[0].tabs.last().unwrap().dirty);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved\r\n🦀");
+    drop(editor);
+    assert!(!Editor::open(&path).unwrap().windows()[0].tabs.last().unwrap().dirty);
+}
+
+#[test]
+#[ntest::timeout(15000)]
 fn split_preserves_tabs_and_rejects_stale_source() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("session.sqlite");
