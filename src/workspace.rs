@@ -37,6 +37,23 @@ pub struct Window {
     pub tabs: Vec<Tab>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllTabsSettings {
+    pub width: i32,
+    pub height: i32,
+    pub columns: [i32; 3],
+    pub keep_open: bool,
+}
+impl Default for AllTabsSettings {
+    fn default() -> Self { Self { width: 760, height: 600, columns: [275, 290, 95], keep_open: false } }
+}
+impl AllTabsSettings {
+    fn valid(&self) -> bool {
+        (420..=32767).contains(&self.width) && (300..=32767).contains(&self.height)
+            && self.columns.iter().all(|width| (0..=32767).contains(width))
+    }
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Sql(rusqlite::Error),
@@ -75,7 +92,7 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 7 {
+        if version > 9 {
             return Err(StoreError::Invalid(
                 "session database was created by a newer version",
             ));
@@ -103,8 +120,41 @@ impl Store {
         if version <= 6 {
             tx.execute_batch("CREATE TABLE recent_files(path BLOB PRIMARY KEY NOT NULL, last_used INTEGER NOT NULL CHECK(last_used > 0)); PRAGMA user_version=7;")?;
         }
+        if version <= 7 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS all_tabs_settings(id INTEGER PRIMARY KEY CHECK(id=1), width INTEGER NOT NULL, height INTEGER NOT NULL, column_tab INTEGER NOT NULL, column_path INTEGER NOT NULL, column_window INTEGER NOT NULL, keep_open INTEGER NOT NULL CHECK(keep_open IN (0,1))); INSERT OR IGNORE INTO all_tabs_settings VALUES(1,760,600,275,290,95,0); PRAGMA user_version=8;")?;
+        }
+        if version <= 8 {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS resident_settings(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1))); INSERT OR IGNORE INTO resident_settings VALUES(1,1); PRAGMA user_version=9;")?;
+        }
         tx.commit()?;
         Ok(Self { conn })
+    }
+
+    pub fn resident_enabled(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row("SELECT enabled FROM resident_settings WHERE id=1", [], |row| row.get(0))?)
+    }
+
+    pub fn set_resident_enabled(&mut self, enabled: bool) -> Result<(), StoreError> {
+        if self.conn.execute("UPDATE resident_settings SET enabled=?1 WHERE id=1", [enabled])? != 1 {
+            return Err(StoreError::Invalid("resident setting is missing"));
+        }
+        Ok(())
+    }
+
+    pub fn all_tabs_settings(&self) -> Result<AllTabsSettings, StoreError> {
+        let settings = self.conn.query_row("SELECT width,height,column_tab,column_path,column_window,keep_open FROM all_tabs_settings WHERE id=1", [], |row| Ok(AllTabsSettings {
+            width: row.get(0)?, height: row.get(1)?, columns: [row.get(2)?, row.get(3)?, row.get(4)?], keep_open: row.get(5)?,
+        }))?;
+        if settings.valid() { Ok(settings) } else { Err(StoreError::Invalid("invalid All Tabs settings")) }
+    }
+
+    pub fn set_all_tabs_settings(&mut self, settings: AllTabsSettings) -> Result<(), StoreError> {
+        if !settings.valid() { return Err(StoreError::Invalid("invalid All Tabs settings")); }
+        if self.conn.execute("UPDATE all_tabs_settings SET width=?1,height=?2,column_tab=?3,column_path=?4,column_window=?5,keep_open=?6 WHERE id=1",
+            params![settings.width, settings.height, settings.columns[0], settings.columns[1], settings.columns[2], settings.keep_open])? != 1 {
+            return Err(StoreError::Invalid("All Tabs settings are missing"));
+        }
+        Ok(())
     }
 
     pub fn theme(&self) -> Result<Theme, StoreError> {
@@ -452,6 +502,12 @@ impl Store {
         let mut windows = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
+            let revision: i64 = row.get(1)?;
+            let width: i32 = row.get(4)?;
+            let height: i32 = row.get(5)?;
+            if id.is_empty() || revision <= 0 || revision == i64::MAX || width <= 0 || height <= 0 {
+                return Err(StoreError::Invalid("session has an invalid window state"));
+            }
             let active: i64 = row.get(6)?;
             let mut ts = self.conn.prepare("SELECT position, id, path, text, encoding, dirty, selection_start, selection_end, baseline, label FROM tabs WHERE window_id=?1 ORDER BY position")?;
             let mut tab_rows = ts.query([&id])?;
@@ -474,8 +530,10 @@ impl Store {
                         Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
                     })
                     .transpose()?;
+                let tab_id: String = tab.get(1)?;
+                if tab_id.is_empty() { return Err(StoreError::Invalid("session has an invalid tab state")); }
                 tabs.push(Tab {
-                    id: tab.get(1)?,
+                    id: tab_id,
                     path,
                     text: tab.get(3)?,
                     encoding: decode_encoding(tab.get(4)?)?,
@@ -500,11 +558,11 @@ impl Store {
             }
             windows.push(Window {
                 id,
-                revision: row.get(1)?,
+                revision,
                 x: row.get(2)?,
                 y: row.get(3)?,
-                width: row.get(4)?,
-                height: row.get(5)?,
+                width,
+                height,
                 active_tab,
                 word_wrap: row.get(7)?,
                 tabs,

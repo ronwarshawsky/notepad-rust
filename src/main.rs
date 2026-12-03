@@ -3,10 +3,12 @@ mod printing;
 mod print_fields_ui;
 mod recent_ui;
 mod markdown_ui;
+mod menu_icons;
+mod format_menu;
 mod spelling_ui;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
-    import, legacy, session, temporary_recovery,
+    import, legacy, session, session_backup, session_lock, session_recovery, temporary_recovery,
     startup::{self, StartupState},
     theme::Theme,
     text_file::{self, Encoding, LineEnding},
@@ -34,8 +36,8 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE, Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId}},
     UI::{
         Controls::{Dialogs::*, *},
-        Input::KeyboardAndMouse::{EnableWindow, GetCapture, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, GetCapture, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, Shell_NotifyIconGetRect, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE},
         WindowsAndMessaging::*,
     },
 };
@@ -44,9 +46,17 @@ const APP_SAVE_EDIT: u32 = WM_APP + 1;
 const APP_THEME_CHANGED: u32 = WM_APP + 2;
 const APP_STATUS_CHANGED: u32 = WM_APP + 3;
 const APP_REFRESH_STATUS: u32 = WM_APP + 4;
+const APP_SEARCH_REFRESH: u32 = WM_APP + 30;
 const APP_FONT_CHANGED: u32 = WM_APP + 5;
 const APP_HISTORY_ERROR: u32 = WM_APP + 6;
 const APP_MARKDOWN_CHANGED: u32 = WM_APP + 7;
+const APP_TRAY: u32 = WM_APP + 80;
+const APP_RESIDENT_OPEN: u32 = WM_APP + 81;
+const APP_RESIDENT_CLOSE: u32 = WM_APP + 82;
+const APP_RESIDENT_EXIT: u32 = WM_APP + 83;
+const APP_RESIDENT_EXECUTE: u32 = WM_APP + 84;
+const APP_RESIDENT_ICON_LOST: u32 = WM_APP + 85;
+const RESIDENT_DEFER_TIMER: usize = 0x4e53;
 // Richedit.h / Commctrl.h edit-control zoom messages.
 const EM_GETZOOM: u32 = WM_USER + 224;
 const EM_SETZOOM: u32 = WM_USER + 225;
@@ -64,6 +74,7 @@ const CMD_ENCODING_UTF8_BOM: usize = 111;
 const CMD_ENCODING_UTF16_LE: usize = 112;
 const CMD_ENCODING_UTF16_BE: usize = 113;
 const CMD_STARTUP: usize = 120;
+const CMD_RESIDENT: usize = 121;
 const CMD_UNDO: usize = 130;
 const CMD_CUT: usize = 131;
 const CMD_COPY: usize = 132;
@@ -100,16 +111,32 @@ const CMD_TEMP_RECOVERY: usize = 176;
 const EDIT_ID: usize = 201;
 const TAB_ID: usize = 202;
 const STATUS_ID: usize = 203;
+const TAB_LIST_ID: usize = 204;
+const FORMAT_BOLD_ID: usize = 205;
+const FORMAT_ITALIC_ID: usize = 206;
+const FORMAT_STRIKE_ID: usize = 207;
+const FORMAT_HEADING_ID: usize = 208;
+const FORMAT_LIST_ID: usize = 209;
+const FORMAT_LINK_ID: usize = 210;
+const FORMAT_TABLE_ID: usize = 211;
 const SEARCH_EDIT_ID: usize = 301;
 const SEARCH_LIST_ID: usize = 302;
 const SEARCH_COUNT_ID: usize = 303;
 const SEARCH_LABEL_ID: usize = 304;
+const SEARCH_PIN_ID: usize = 305;
+const SEARCH_CLOSE_TAB_ID: usize = 306;
 const GOTO_EDIT_ID: usize = 401;
 const TAB_DRAG_SCROLL_TIMER: usize = 0x4e52;
 thread_local! {
     static WINDOWS: Cell<usize> = const { Cell::new(0) };
     static HISTORIES: RefCell<HashMap<String, History>> = RefCell::new(HashMap::new());
+    static RESIDENT_HOST: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static TRAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static RESIDENT_PREFERENCE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_RESIDENT_ACTIONS: RefCell<VecDeque<u32>> = const { RefCell::new(VecDeque::new()) };
+    static MENU_COLOR_WARNING: Cell<bool> = const { Cell::new(false) };
 }
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 type SharedEditor = Rc<RefCell<Editor>>;
 struct WindowData {
@@ -117,6 +144,14 @@ struct WindowData {
     id: String,
     edit: HWND,
     tabs: HWND,
+    tab_list: HWND,
+    format_tip: HWND,
+    format_tip_text: Vec<u16>,
+    format_hover: Cell<Option<usize>>,
+    format_visible: Cell<usize>,
+    format_view_menu: HMENU,
+    format_menu_active: Cell<bool>,
+    format_layout_busy: Cell<bool>,
     status: HWND,
     font: HFONT,
     status_font: HFONT,
@@ -131,6 +166,8 @@ struct WindowData {
     find: Option<Box<FindDialog>>,
     document_stats: Cell<DocumentStats>,
     goto: HWND,
+    link_dialog: HWND,
+    table_dialog: HWND,
     spelling: HWND,
     print_fields: HWND,
     recent_files: HWND,
@@ -143,6 +180,7 @@ struct WindowData {
     pending_high_surrogate: Cell<Option<u16>>,
     unicode_batch: Cell<bool>,
     edit_operation_depth: Cell<u32>,
+    ime_composing: Cell<bool>,
 }
 
 struct TabDrag { tab_id: String, x: i32, y: i32, dragging: bool, scroll: i32 }
@@ -191,6 +229,11 @@ struct SearchData {
     count: HWND,
     open: HWND,
     close: HWND,
+    pin: HWND,
+    close_tab: HWND,
+    settings: rust_notepad::workspace::AllTabsSettings,
+    list_width: i32,
+    saved_on_close: bool,
     font: HFONT,
     theme: Theme,
     brushes: [HBRUSH; 5],
@@ -208,6 +251,82 @@ impl Drop for SearchData {
         unsafe {
             for brush in self.brushes { if !brush.is_null() { DeleteObject(brush); } }
             if !self.font.is_null() { DeleteObject(self.font); }
+        }
+    }
+}
+
+unsafe extern "system" fn collect_search_windows(hwnd: HWND, param: LPARAM) -> i32 {
+    unsafe {
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) as usize;
+        if String::from_utf16_lossy(&class[..len]) == "RustNotepadTabSearch" {
+            (&mut *(param as *mut Vec<HWND>)).push(hwnd);
+        }
+        1
+    }
+}
+
+unsafe fn search_windows() -> Vec<HWND> {
+    let mut windows = Vec::new();
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(collect_search_windows), &mut windows as *mut _ as LPARAM); }
+    windows
+}
+
+struct SuspendedSearchPins(Vec<HWND>);
+impl SuspendedSearchPins {
+    unsafe fn new() -> Self {
+        let mut windows = Vec::new();
+        for hwnd in unsafe { search_windows() } {
+            let pin = unsafe { GetDlgItem(hwnd, SEARCH_PIN_ID as i32) };
+            if !pin.is_null() && unsafe { SendMessageW(pin, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize {
+                unsafe { SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+                windows.push(hwnd);
+            }
+        }
+        Self(windows)
+    }
+}
+impl Drop for SuspendedSearchPins {
+    fn drop(&mut self) {
+        unsafe {
+            for &hwnd in &self.0 {
+                if IsWindow(hwnd) == 0 { continue; }
+                let pin = GetDlgItem(hwnd, SEARCH_PIN_ID as i32);
+                if !pin.is_null() && SendMessageW(pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn refresh_all_tab_searches() {
+    for hwnd in unsafe { search_windows() } { unsafe { PostMessageW(hwnd, APP_SEARCH_REFRESH, 0, 0); } }
+}
+
+unsafe fn preserve_pinned_searches(owner: HWND) {
+    unsafe extern "system" fn find_other(hwnd: HWND, param: LPARAM) -> i32 {
+        unsafe {
+            let request = &mut *(param as *mut (HWND, HWND));
+            let mut class = [0u16; 64];
+            let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) as usize;
+            if hwnd != request.0 && String::from_utf16_lossy(&class[..len]) == "RustNotepadWindow" {
+                request.1 = hwnd;
+                return 0;
+            }
+            1
+        }
+    }
+    unsafe {
+        let mut request: (HWND, HWND) = (owner, ptr::null_mut());
+        EnumThreadWindows(GetCurrentThreadId(), Some(find_other), &mut request as *mut _ as LPARAM);
+        if request.1.is_null() { return; }
+        for hwnd in search_windows() {
+            let pin = GetDlgItem(hwnd, SEARCH_PIN_ID as i32);
+            if GetWindow(hwnd, GW_OWNER) == owner && !pin.is_null()
+                && SendMessageW(pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, request.1 as isize);
+            }
         }
     }
 }
@@ -450,7 +569,12 @@ unsafe fn choose_editor_font(hwnd: HWND, state: *mut WindowData) -> Result<(), S
 unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, reference: usize) -> LRESULT {
     unsafe {
         let state = reference as *mut WindowData;
+        if !state.is_null() {
+            if message == WM_IME_STARTCOMPOSITION { (*state).ime_composing.set(true); }
+            else if message == WM_IME_ENDCOMPOSITION { (*state).ime_composing.set(false); }
+        }
         if message == WM_NCDESTROY {
+            if !state.is_null() { (*state).ime_composing.set(false); }
             RemoveWindowSubclass(hwnd, Some(edit_subclass), id);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
@@ -520,6 +644,9 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 || (message == WM_KEYDOWN && matches!(wparam, 0x08 | 0x2e)));
         if operation { (*state).edit_operation_depth.set((*state).edit_operation_depth.get() + 1); }
         let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        if message == WM_KILLFOCUS && !state.is_null() && !(*state).loading.get() {
+            PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
+        }
         if operation {
             let remaining = (*state).edit_operation_depth.get() - 1;
             (*state).edit_operation_depth.set(remaining);
@@ -564,6 +691,7 @@ unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: L
             (CMD_PASTE, "Paste", false), (CMD_DELETE, "Delete", true), (CMD_SELECT_ALL, "Select all", false)] {
             AppendMenuW(menu, MF_STRING | if requires_selection && selection.0 == selection.1 { MF_GRAYED } else { 0 }, command, wide(label).as_ptr());
         }
+        if let Err(error) = menu_icons::apply_popup(menu) { alert(parent, error); }
         let mut point = windows_sys::Win32::Foundation::POINT { x: (lparam as u16 as i16) as i32, y: ((lparam >> 16) as u16 as i16) as i32 };
         if lparam == -1 {
             if GetCaretPos(&mut point) == 0 || ClientToScreen(edit, &mut point) == 0 { GetCursorPos(&mut point); }
@@ -876,6 +1004,14 @@ mod title_tests {
     use super::*;
     use rust_notepad::workspace::Tab;
 
+    #[test]
+    #[ntest::timeout(10000)]
+    fn recovery_timestamps_are_readable_utc() {
+        assert_eq!(recovery_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(recovery_timestamp(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert!(recovery_timestamp(u64::MAX).contains("seconds since 1970 UTC"));
+    }
+
     fn untitled(text: &str) -> Tab {
         Tab {
             id: "title-test".into(), path: None, text: text.into(),
@@ -979,14 +1115,179 @@ unsafe fn alert(hwnd: HWND, message: &str) {
     }
 }
 
+unsafe fn tray_icon(host: HWND, add: bool) -> bool {
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = host;
+        data.uID = 1;
+        if add {
+            data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            data.uCallbackMessage = APP_TRAY;
+            data.hIcon = LoadIconW(GetModuleHandleW(ptr::null()), 1usize as _);
+            let tip = wide("NR");
+            data.szTip[..tip.len()].copy_from_slice(&tip);
+            if data.hIcon.is_null() { return false; }
+        }
+        Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &data) != 0
+    }
+}
+
+unsafe fn tray_available(host: HWND) -> bool {
+    unsafe {
+        if host.is_null() { return false; }
+        let mut identifier: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        identifier.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        identifier.hWnd = host;
+        identifier.uID = 1;
+        let mut rectangle = std::mem::zeroed();
+        Shell_NotifyIconGetRect(&identifier, &mut rectangle) == 0
+    }
+}
+
+unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if TASKBAR_CREATED.get().copied() == Some(message) && RESIDENT_PREFERENCE.with(Cell::get) {
+            let added = tray_icon(hwnd, true);
+            TRAY_ACTIVE.with(|active| active.set(added));
+            if !added {
+                PostMessageW(hwnd, APP_RESIDENT_EXECUTE, APP_RESIDENT_ICON_LOST as usize, 0);
+            }
+            return 0;
+        }
+        match message {
+            APP_RESIDENT_OPEN | APP_RESIDENT_CLOSE | APP_RESIDENT_EXIT => {
+                let mut windows = ThreadWindowList::default();
+                EnumThreadWindows(GetCurrentThreadId(), Some(collect_thread_windows), &mut windows as *mut _ as LPARAM);
+                if !windows.modal.is_null() {
+                    SetForegroundWindow(windows.modal);
+                    return 2;
+                }
+                return if PostMessageW(hwnd, APP_RESIDENT_EXECUTE, message as usize, 0) != 0 { 1 } else { 0 };
+            }
+            // Modal Windows message loops dispatch window messages themselves.
+            // Keep the action until the outer NR loop can process it.
+            APP_RESIDENT_EXECUTE => {
+                DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow_mut().push_back(wparam as u32));
+                SetTimer(hwnd, RESIDENT_DEFER_TIMER, 100, None);
+                return 0;
+            }
+            WM_TIMER if wparam == RESIDENT_DEFER_TIMER => {
+                let next = DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow_mut().pop_front());
+                if let Some(action) = next {
+                    if PostMessageW(hwnd, APP_RESIDENT_EXECUTE, action as usize, 0) == 0 {
+                        DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow_mut().push_front(action));
+                    }
+                }
+                if DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow().is_empty()) { KillTimer(hwnd, RESIDENT_DEFER_TIMER); }
+                return 0;
+            }
+            APP_TRAY => {
+                match lparam as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => { SendMessageW(hwnd, APP_RESIDENT_OPEN, 0, 0); }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let menu = CreatePopupMenu();
+                        if !menu.is_null() {
+                            AppendMenuW(menu, MF_STRING, 1, wide("Open all windows").as_ptr());
+                            AppendMenuW(menu, MF_STRING, 2, wide("Close all windows").as_ptr());
+                            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                            AppendMenuW(menu, MF_STRING, 3, wide("Exit NR").as_ptr());
+                            if let Err(error) = menu_icons::apply_tray(menu) { alert(hwnd, error); }
+                            let mut point = std::mem::zeroed();
+                            if GetCursorPos(&mut point) != 0 {
+                                SetForegroundWindow(hwnd);
+                                let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, ptr::null());
+                                let request = match command { 1 => APP_RESIDENT_OPEN, 2 => APP_RESIDENT_CLOSE, 3 => APP_RESIDENT_EXIT, _ => 0 };
+                                if request != 0 { SendMessageW(hwnd, request, 0, 0); }
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                            }
+                            DestroyMenu(menu);
+                        }
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_QUERYENDSESSION => {
+                let mut windows = ThreadWindowList::default();
+                EnumThreadWindows(GetCurrentThreadId(), Some(collect_thread_windows), &mut windows as *mut _ as LPARAM);
+                for editor in windows.editors {
+                    let state = data(editor);
+                    if !state.is_null() && !persist_edit(editor, state) { return 0; }
+                }
+                return 1;
+            }
+            WM_DESTROY => {
+                if TRAY_ACTIVE.with(Cell::get) { tray_icon(hwnd, false); TRAY_ACTIVE.with(|active| active.set(false)); }
+                RESIDENT_HOST.with(|host| host.set(ptr::null_mut()));
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+#[derive(Default)]
+struct ThreadWindowList { editors: Vec<HWND>, other_visible: bool, modal: HWND }
+
+unsafe extern "system" fn collect_thread_windows(hwnd: HWND, parameter: LPARAM) -> i32 {
+    unsafe {
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        let list = &mut *(parameter as *mut ThreadWindowList);
+        let class = String::from_utf16_lossy(&class[..length]);
+        if class == "RustNotepadWindow" { list.editors.push(hwnd); }
+        else if IsWindowVisible(hwnd) != 0 && class != "RustNotepadMarkdownPreview" && !class.eq_ignore_ascii_case("tooltips_class32") {
+            list.other_visible = true;
+            if class == "#32770" { list.modal = hwnd; }
+        }
+        1
+    }
+}
+
+fn session_identity(database: &std::path::Path) -> Result<String, String> {
+    let parent = database.parent().ok_or("Session path has no parent directory")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let absolute = if database.exists() { std::fs::canonicalize(database) } else {
+        std::fs::canonicalize(parent).map(|parent| parent.join(database.file_name().unwrap_or_default()))
+    }.map_err(|error| format!("Could not resolve the session path: {error}"))?;
+    let identity = absolute.to_str().ok_or("The session path cannot be represented as Unicode for resident-session identification.")?;
+    Ok(format!("NR session: {identity}"))
+}
+
+unsafe fn forward_to_resident(identity: &str) -> Result<(), String> {
+    unsafe {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let host = FindWindowW(wide("RustNotepadResident").as_ptr(), wide(identity).as_ptr());
+            if !host.is_null() {
+                let mut result = 0usize;
+                if SendMessageTimeoutW(host, APP_RESIDENT_OPEN, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut result) != 0 {
+                    if result == 1 { return Ok(()); }
+                    if result == 2 { return Err("Finish or close the open NR dialog before reopening its windows.".into()); }
+                }
+                return Err("Could not confirm that the running NR session accepted the request to open its windows.".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("NR is already running with a different session path, or its resident host did not start.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         unsafe {
             alert(ptr::null_mut(), &error);
         }
+        std::process::exit(1);
     }
 }
 fn run() -> Result<(), String> {
+    let database = configured_session_path()?;
+    let identity = session_identity(&database)?;
     unsafe {
         let mutex_name = wide("Local\\RustNotepadSessionOwner");
         let mutex = CreateMutexW(ptr::null(), 0, mutex_name.as_ptr());
@@ -995,24 +1296,138 @@ fn run() -> Result<(), String> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
-            return Err(
-                "NR is already running. Use its New Window command to open another window.".into(),
-            );
+            return forward_to_resident(&identity);
         }
-        let result = run_locked();
+        let lock = match session_lock::acquire(&database) {
+            Ok(lock) => lock,
+            Err(error) => { CloseHandle(mutex); return Err(format!("Could not exclusively open the NR session. Another Windows session may already be using it: {error}")); }
+        };
+        let result = run_locked(&database, &identity);
+        drop(lock);
         CloseHandle(mutex);
         result
     }
 }
-unsafe fn run_locked() -> Result<(), String> {
-    let database = configured_session_path()?;
+
+unsafe fn recovery_question(message: &str) -> i32 {
+    unsafe { MessageBoxW(ptr::null_mut(), wide(message).as_ptr(), wide("NR session recovery").as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) }
+}
+
+fn recovery_timestamp(seconds: u64) -> String {
+    let Some(ticks) = seconds.checked_mul(10_000_000).and_then(|value| value.checked_add(116_444_736_000_000_000)) else {
+        return format!("{seconds} seconds since 1970 UTC");
+    };
+    let filetime = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut time: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { windows_sys::Win32::System::Time::FileTimeToSystemTime(&filetime, &mut time) } == 0 {
+        return format!("{seconds} seconds since 1970 UTC");
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond)
+}
+
+unsafe fn recover_session(database: &std::path::Path, reason: &str, evidence: &session_recovery::PreflightEvidence) -> Result<(), String> {
+    unsafe {
+        let scan = match session_backup::scan(database) {
+            Ok(scan) => scan,
+            Err(error) => {
+                alert(ptr::null_mut(), &format!("Could not inspect NR recovery points: {error}. You can still review the Microsoft Notepad recovery option."));
+                session_backup::SnapshotScan::default()
+            }
+        };
+        let invalid_count = scan.failures.len();
+        let usable = scan.snapshots;
+        for (index, snapshot) in usable.iter().enumerate() {
+            let name = snapshot.path.file_name().unwrap_or_default().to_string_lossy();
+            let message = format!("{reason}\n\nNR recovery point {} of {}:\n{}\n{}\n{} windows, {} tabs, {} unsaved tabs.\n\nYes: restore this point. No: review the next option. Cancel: leave all files unchanged.\n\nOlder recovery points may contain tabs you later closed. {} invalid or unreadable recovery points were skipped.",
+                index + 1, usable.len(), recovery_timestamp(snapshot.timestamp), name, snapshot.windows, snapshot.tabs, snapshot.dirty_tabs, invalid_count);
+            match recovery_question(&message) {
+                IDYES => {
+                    let evidence = session_recovery::recover_with_evidence(database, Some(snapshot), Some(evidence), |_| Ok(())).map_err(|error| format!("Could not restore the NR recovery point: {error}"))?;
+                    MessageBoxW(ptr::null_mut(), wide(&format!("NR restored the selected recovery point. Original session files, if present, are preserved at:\n{}", evidence.display())).as_ptr(), wide("NR session recovery").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                    return Ok(());
+                }
+                IDNO => {}
+                _ => return Err("Session recovery was cancelled; no session was replaced.".into()),
+            }
+        }
+        let message = format!("{reason}\n\nNo NR recovery point was selected. Would you like to recover candidates from the Microsoft Notepad cache?\n\nThese are read-only, best-effort copies. They may be old, incomplete or duplicated, and cannot recover NR-only or newer edits.\n\nYes: import available candidates. No: review the empty-session option. Cancel: leave files unchanged.");
+        match recovery_question(&message) {
+            IDYES => {
+                let local = notepad_local_state()?;
+                let backups = match std::env::var_os("NR_NOTEPAD_BACKUPS") {
+                    Some(path) => PathBuf::from(path),
+                    None => PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable")?).join("NotepadManager/Backups"),
+                };
+                let source = session::scan_with_backups(&local, &backups);
+                let mut result = String::new();
+                let evidence = session_recovery::recover_with_evidence(database, None, Some(evidence), |editor| {
+                    let mut count = 0usize;
+                    let mut issues = Vec::new();
+                    match source {
+                        Ok(ref snapshot) => {
+                            let report = import::import(editor, snapshot);
+                            count += report.tabs_imported;
+                            issues.extend(report.issues.into_iter().map(|issue| issue.message));
+                        }
+                        Err(ref error) => issues.push(format!("Could not scan the Notepad session: {error}")),
+                    }
+                    match temporary_recovery::import(editor, &local) {
+                        Ok(report) => { count += report.tabs_imported; issues.extend(report.issues.into_iter().map(|issue| issue.message)); }
+                        Err(error) => issues.push(format!("Could not scan temporary Notepad candidates: {error}")),
+                    }
+                    if count == 0 { return Err(std::io::Error::other(format!("No Notepad candidates could be imported. {}", issues.first().cloned().unwrap_or_default()))); }
+                    result = format!("Imported {count} candidate tabs. {} issues were reported. {}", issues.len(), issues.first().cloned().unwrap_or_default());
+                    Ok(())
+                }).map_err(|error| format!("Could not recover Notepad candidates: {error}"))?;
+                MessageBoxW(ptr::null_mut(), wide(&format!("{result}\n\nOriginal session files, if present, are preserved at:\n{}", evidence.display())).as_ptr(), wide("NR session recovery").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                Ok(())
+            }
+            IDNO => {
+                match recovery_question("Start a new empty NR session? Original session files, if present, will be preserved separately.\n\nYes: start an empty session. No or Cancel: leave the session unchanged.") {
+                    IDYES => { session_recovery::recover_with_evidence(database, None, Some(evidence), |_| Ok(())).map_err(|error| format!("Could not create an empty recovery session: {error}"))?; Ok(()) }
+                    _ => Err("Session recovery was cancelled; no session was replaced.".into()),
+                }
+            }
+            _ => Err("Session recovery was cancelled; no session was replaced.".into()),
+        }
+    }
+}
+
+unsafe fn open_session(database: &std::path::Path) -> Result<Editor, String> {
+    use session_recovery::Health;
+    if session_recovery::pending_directory(database).exists() {
+        session_recovery::resume(database).map_err(|error| format!("Could not finish an interrupted session recovery: {error}"))?;
+    }
+    let evidence = session_recovery::capture_preflight(database).map_err(|error| format!("Could not preserve session recovery evidence: {error}"))?;
+    let health = session_recovery::diagnose_preflight(&evidence).map_err(|error| format!("Could not inspect the session database: {error}"))?;
+    let reason = match health {
+        Health::Missing if session_recovery::initialized_marker(database).exists() || session_backup::directory(database).exists() || ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let mut path = database.as_os_str().to_os_string(); path.push(suffix); std::path::Path::new(&path).exists()
+        }) => Some("The NR session database is missing.".to_owned()),
+        Health::Missing => None,
+        Health::Damaged(reason) => Some(format!("The NR session database is damaged: {reason}")),
+        Health::NewerVersion(_) => return Err("This session was created by a newer version of NR. Update NR before opening it.".into()),
+        Health::Healthy => None,
+    };
+    if let Some(reason) = reason { unsafe { recover_session(database, &reason, &evidence)?; } }
+    let editor = match Editor::open(database) {
+        Ok(editor) => Ok(editor),
+        Err(rust_notepad::editor::EditorError::Store(rust_notepad::workspace::StoreError::Invalid(reason))) if reason != "session database was created by a newer version" => {
+            unsafe { recover_session(database, &format!("The NR session cannot be loaded: {reason}"), &evidence)?; }
+            Editor::open(database).map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }?;
+    session_recovery::mark_initialized(database).map_err(|error| format!("Could not mark the initialized NR session: {error}"))?;
+    Ok(editor)
+}
+
+unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), String> {
     let parent = database
         .parent()
         .ok_or("Session path has no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let editor = Rc::new(RefCell::new(
-        Editor::open(&database).map_err(|e| e.to_string())?,
-    ));
+    let editor = Rc::new(RefCell::new(unsafe { open_session(database)? }));
 
     if editor.borrow().windows().is_empty() {
         editor
@@ -1028,20 +1443,38 @@ unsafe fn run_locked() -> Result<(), String> {
             return Err("Could not initialize tab controls.".into());
         }
         let instance = GetModuleHandleW(ptr::null());
+        let app_icon = LoadIconW(instance, 1usize as _);
+        if app_icon.is_null() { return Err("Could not load the NR application icon.".into()); }
         let class = wide("RustNotepadWindow");
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(window_proc);
         wc.hInstance = instance;
+        wc.hIcon = app_icon;
         wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         wc.hbrBackground = (COLOR_WINDOW + 1) as _;
         wc.lpszClassName = class.as_ptr();
         if RegisterClassW(&wc) == 0 {
             return Err("Could not register the NR window class.".into());
         }
+        let resident_class = wide("RustNotepadResident");
+        let mut resident_wc: WNDCLASSW = std::mem::zeroed();
+        resident_wc.lpfnWndProc = Some(resident_proc);
+        resident_wc.hInstance = instance;
+        resident_wc.hIcon = app_icon;
+        resident_wc.lpszClassName = resident_class.as_ptr();
+        if RegisterClassW(&resident_wc) == 0 { return Err("Could not register the NR resident host.".into()); }
+        let taskbar_message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        if taskbar_message == 0 { return Err("Could not register the Windows taskbar notification.".into()); }
+        let _ = TASKBAR_CREATED.set(taskbar_message);
+        let host = CreateWindowExW(0, resident_class.as_ptr(), wide(identity).as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0,
+            ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
+        if host.is_null() { return Err("Could not create the NR resident host.".into()); }
+        RESIDENT_HOST.with(|value| value.set(host));
         let report_class = wide("RustNotepadImportReport");
         let mut report_wc: WNDCLASSW = std::mem::zeroed();
         report_wc.lpfnWndProc = Some(report_proc);
         report_wc.hInstance = instance;
+        report_wc.hIcon = app_icon;
         report_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         report_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
         report_wc.lpszClassName = report_class.as_ptr();
@@ -1052,6 +1485,7 @@ unsafe fn run_locked() -> Result<(), String> {
         let mut search_wc: WNDCLASSW = std::mem::zeroed();
         search_wc.lpfnWndProc = Some(search_proc);
         search_wc.hInstance = instance;
+        search_wc.hIcon = app_icon;
         search_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         search_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
         search_wc.lpszClassName = search_class.as_ptr();
@@ -1062,10 +1496,29 @@ unsafe fn run_locked() -> Result<(), String> {
         let mut goto_wc: WNDCLASSW = std::mem::zeroed();
         goto_wc.lpfnWndProc = Some(goto_proc);
         goto_wc.hInstance = instance;
+        goto_wc.hIcon = app_icon;
         goto_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         goto_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
         goto_wc.lpszClassName = goto_class.as_ptr();
         if RegisterClassW(&goto_wc) == 0 { return Err("Could not register the Go To window.".into()); }
+        let link_class = wide("RustNotepadLink");
+        let mut link_wc: WNDCLASSW = std::mem::zeroed();
+        link_wc.lpfnWndProc = Some(link_proc);
+        link_wc.hInstance = instance;
+        link_wc.hIcon = app_icon;
+        link_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+        link_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
+        link_wc.lpszClassName = link_class.as_ptr();
+        if RegisterClassW(&link_wc) == 0 { return Err("Could not register the Link window.".into()); }
+        let table_class = wide("RustNotepadTable");
+        let mut table_wc: WNDCLASSW = std::mem::zeroed();
+        table_wc.lpfnWndProc = Some(table_proc);
+        table_wc.hInstance = instance;
+        table_wc.hIcon = app_icon;
+        table_wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+        table_wc.hbrBackground = (COLOR_WINDOW + 1) as _;
+        table_wc.lpszClassName = table_class.as_ptr();
+        if RegisterClassW(&table_wc) == 0 { return Err("Could not register the Table window.".into()); }
         spelling_ui::register(instance)?;
         print_fields_ui::register(instance)?;
         printing::register(instance)?;
@@ -1126,6 +1579,9 @@ unsafe fn run_locked() -> Result<(), String> {
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'G' as u16, cmd: CMD_GOTO as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'W' as u16, cmd: CMD_WORD_WRAP as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'P' as u16, cmd: CMD_PRINT as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'B' as u16, cmd: FORMAT_BOLD_ID as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'I' as u16, cmd: FORMAT_ITALIC_ID as u16 },
+            ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'X' as u16, cmd: FORMAT_STRIKE_ID as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Z' as u16, cmd: CMD_UNDO as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL, key: b'Y' as u16, cmd: CMD_REDO as u16 },
             ACCEL { fVirt: FVIRTKEY | FCONTROL | FSHIFT, key: b'Z' as u16, cmd: CMD_REDO as u16 },
@@ -1139,6 +1595,23 @@ unsafe fn run_locked() -> Result<(), String> {
             return Err("Could not create keyboard shortcuts.".into());
         }
         if let Some(id) = pending.pop_front() { create_window(editor.clone(), id)?; }
+        let resident = editor.borrow().resident_enabled().map_err(|error| error.to_string())?;
+        RESIDENT_PREFERENCE.with(|value| value.set(resident));
+        if resident {
+            let added = tray_icon(host, true);
+            TRAY_ACTIVE.with(|value| value.set(added));
+            if !added { alert(ptr::null_mut(), "NR could not create its notification icon. Closing the last editor will exit NR until the icon is available."); }
+        }
+        let backup_worker = session_backup::BackupWorker::start(database.to_path_buf())
+            .map_err(|error| format!("Could not start session backups: {error}"))?;
+        let backup_timer = SetTimer(ptr::null_mut(), 0, 1000, None);
+        if backup_timer == 0 {
+            for report in backup_worker.shutdown() {
+                if let Err(error) = report { alert(ptr::null_mut(), &error); }
+            }
+            return Err("Could not monitor session backups.".into());
+        }
+        let mut last_backup_error: Option<String> = None;
         // Restore one window per idle timer tick so already-open editors can
         // process input and paint while a large session is still loading.
         let mut restore_timer = if pending.is_empty() { 0 } else { SetTimer(ptr::null_mut(), 0, 1, None) };
@@ -1156,6 +1629,78 @@ unsafe fn run_locked() -> Result<(), String> {
             }
             if status < 0 {
                 return Err("Windows message loop failed.".into());
+            }
+            if message.hwnd == host && message.message == APP_RESIDENT_EXECUTE && matches!(message.wParam as u32, APP_RESIDENT_OPEN | APP_RESIDENT_ICON_LOST) {
+                let icon_lost = message.wParam as u32 == APP_RESIDENT_ICON_LOST;
+                if icon_lost && TRAY_ACTIVE.with(Cell::get) && tray_available(host) { continue; }
+                if editor.borrow().windows().is_empty() {
+                    if let Err(error) = editor.borrow_mut().new_window() { alert(ptr::null_mut(), &error.to_string()); continue; }
+                }
+                let ids: Vec<_> = editor.borrow().windows().iter().map(|window| window.id.clone()).collect();
+                pending = ids.into_iter().filter(|id| editor_window(id).is_null()).collect();
+                if WINDOWS.with(Cell::get) == 0 {
+                    if let Some(id) = pending.pop_front() {
+                        if let Err(error) = create_window(editor.clone(), id) { alert(ptr::null_mut(), &error); }
+                    }
+                } else {
+                    let existing: Vec<_> = editor.borrow().windows().iter().map(|window| editor_window(&window.id)).filter(|window| !window.is_null()).collect();
+                    for hwnd in &existing {
+                        if IsIconic(*hwnd) != 0 || IsWindowVisible(*hwnd) == 0 { ShowWindow(*hwnd, SW_SHOWNOACTIVATE); }
+                    }
+                    if let Some(hwnd) = existing.first() { SetForegroundWindow(*hwnd); }
+                }
+                if restore_timer == 0 && !pending.is_empty() {
+                    restore_timer = SetTimer(ptr::null_mut(), 0, 1, None);
+                    if restore_timer == 0 {
+                        for id in pending.drain(..) {
+                            if let Err(error) = create_window_with_activation(editor.clone(), id, false) { alert(ptr::null_mut(), &error); }
+                        }
+                    }
+                }
+                if icon_lost { alert(ptr::null_mut(), "NR lost its notification icon. Its editor windows are available; closing the last window will exit NR until the icon is restored."); }
+                continue;
+            }
+            if message.hwnd == host && message.message == APP_RESIDENT_EXECUTE && matches!(message.wParam as u32, APP_RESIDENT_CLOSE | APP_RESIDENT_EXIT) {
+                let action = message.wParam as u32;
+                if action == APP_RESIDENT_CLOSE && (!TRAY_ACTIVE.with(Cell::get) || !tray_available(host)) {
+                    TRAY_ACTIVE.with(|active| active.set(false));
+                    alert(ptr::null_mut(), "The NR notification icon is unavailable, so windows cannot be closed together while NR remains resident.");
+                    continue;
+                }
+                let mut windows = ThreadWindowList::default();
+                EnumThreadWindows(GetCurrentThreadId(), Some(collect_thread_windows), &mut windows as *mut _ as LPARAM);
+                if windows.other_visible {
+                    alert(ptr::null_mut(), "Finish or close the open NR dialog before closing all windows or exiting.");
+                    continue;
+                }
+                if restore_timer != 0 { KillTimer(ptr::null_mut(), restore_timer); restore_timer = 0; }
+                pending.clear();
+                for hwnd in windows.editors {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    if IsWindow(hwnd) != 0 { break; }
+                }
+                if action == APP_RESIDENT_EXIT && WINDOWS.with(Cell::get) == 0 {
+                    DestroyWindow(host);
+                    PostQuitMessage(0);
+                }
+                continue;
+            }
+            if message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == backup_timer {
+                while let Some(report) = backup_worker.try_report() {
+                    match report {
+                        Ok(_) => last_backup_error = None,
+                        Err(error) if last_backup_error.as_ref() != Some(&error) => {
+                            alert(ptr::null_mut(), &error);
+                            last_backup_error = Some(error);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if TRAY_ACTIVE.with(Cell::get) && !tray_available(host) {
+                    TRAY_ACTIVE.with(|active| active.set(false));
+                    PostMessageW(host, APP_RESIDENT_EXECUTE, APP_RESIDENT_ICON_LOST as usize, 0);
+                }
+                continue;
             }
             if restore_timer != 0 && message.hwnd.is_null() && message.message == WM_TIMER && message.wParam == restore_timer {
                 if WINDOWS.with(|count| count.get()) == 0 {
@@ -1205,7 +1750,7 @@ unsafe fn run_locked() -> Result<(), String> {
                 }
                 let mut class = [0u16; 64];
                 let length = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
-                if length > 0 && matches!(String::from_utf16_lossy(&class[..length as usize]).as_str(), "RustNotepadTabSearch" | "RustNotepadGoTo" | "RustNotepadSpelling" | "RustNotepadPrintFields" | "RustNotepadPrintProgress" | "RustNotepadRecentFiles") {
+                if length > 0 && matches!(String::from_utf16_lossy(&class[..length as usize]).as_str(), "RustNotepadTabSearch" | "RustNotepadGoTo" | "RustNotepadLink" | "RustNotepadTable" | "RustNotepadSpelling" | "RustNotepadPrintFields" | "RustNotepadPrintProgress" | "RustNotepadRecentFiles") {
                     if IsDialogMessageW(root, &message) == 0 {
                         TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -1220,7 +1765,14 @@ unsafe fn run_locked() -> Result<(), String> {
             DispatchMessageW(&message);
         }
         if restore_timer != 0 { KillTimer(ptr::null_mut(), restore_timer); }
+        KillTimer(ptr::null_mut(), backup_timer);
+        for report in backup_worker.shutdown() {
+            if let Err(error) = report {
+                if last_backup_error.as_ref() != Some(&error) { alert(ptr::null_mut(), &error); }
+            }
+        }
         DestroyAcceleratorTable(accelerator);
+        if !RESIDENT_HOST.with(Cell::get).is_null() { DestroyWindow(host); }
         markdown_ui::uninitialize();
     }
     Ok(())
@@ -1247,6 +1799,14 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         id,
         edit: ptr::null_mut(),
         tabs: ptr::null_mut(),
+        tab_list: ptr::null_mut(),
+        format_tip: ptr::null_mut(),
+        format_tip_text: Vec::new(),
+        format_hover: Cell::new(None),
+        format_visible: Cell::new(7),
+        format_view_menu: ptr::null_mut(),
+        format_menu_active: Cell::new(false),
+        format_layout_busy: Cell::new(false),
         status: ptr::null_mut(),
         font: ptr::null_mut(),
         status_font: ptr::null_mut(),
@@ -1261,6 +1821,8 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         find: None,
         document_stats: Cell::new(DocumentStats { characters: 0, endings: "No line endings" }),
         goto: ptr::null_mut(),
+        link_dialog: ptr::null_mut(),
+        table_dialog: ptr::null_mut(),
         spelling: ptr::null_mut(),
         print_fields: ptr::null_mut(),
         recent_files: ptr::null_mut(),
@@ -1273,6 +1835,7 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         pending_high_surrogate: Cell::new(None),
         unicode_batch: Cell::new(false),
         edit_operation_depth: Cell::new(0),
+        ime_composing: Cell::new(false),
     });
     let raw = Box::into_raw(data);
     unsafe {
@@ -1403,6 +1966,8 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(settings, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(settings, MF_POPUP, theme_menu as usize, wide("Theme").as_ptr());
         AppendMenuW(settings, MF_STRING, CMD_FONT, wide("Font…").as_ptr());
+        AppendMenuW(settings, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(settings, MF_STRING, CMD_RESIDENT, wide("Keep NR in the notification area").as_ptr());
         AppendMenuW(menu, MF_POPUP, settings as usize, wide("Settings").as_ptr());
         let edit_menu = CreatePopupMenu();
         AppendMenuW(edit_menu, MF_STRING, CMD_UNDO, wide("Undo\tCtrl+Z").as_ptr());
@@ -1440,6 +2005,8 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_OUT, wide("Zoom out\tCtrl+-").as_ptr());
         AppendMenuW(view_menu, MF_STRING, CMD_ZOOM_RESET, wide("Restore default zoom\tCtrl+0").as_ptr());
         AppendMenuW(menu, MF_POPUP, view_menu as usize, wide("View").as_ptr());
+        if let Err(error) = format_menu::append(menu) { alert(hwnd, error); return false; }
+        if let Err(error) = menu_icons::apply(menu) { alert(hwnd, error); }
         SetMenu(hwnd, menu);
         (*state).tabs = CreateWindowExW(
             0,
@@ -1455,6 +2022,9 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             instance,
             ptr::null(),
         );
+        (*state).tab_list = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Tabs ▾").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0, 0, 72, 28, hwnd, TAB_LIST_ID as _, instance, ptr::null());
         let word_wrap = {
             let editor = (*state).editor.borrow();
             editor.windows().iter().find(|window| window.id == (*state).id)
@@ -1483,9 +2053,11 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         (*state).status = CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(),
             WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE as u32,
             0, 0, 100, 24, hwnd, STATUS_ID as _, instance, ptr::null());
-        if (*state).edit.is_null() || (*state).tabs.is_null() || (*state).status.is_null() {
+        if (*state).edit.is_null() || (*state).tabs.is_null() || (*state).tab_list.is_null() || (*state).status.is_null()
+        {
             return false;
         }
+        SendMessageW((*state).tab_list, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
         if !apply_theme(hwnd, state, (*state).theme) {
             alert(hwnd, "Could not create theme colors.");
             return false;
@@ -1537,9 +2109,13 @@ unsafe fn layout(hwnd: HWND, state: *mut WindowData) {
     unsafe {
         let mut rect = std::mem::zeroed();
         GetClientRect(hwnd, &mut rect);
+        format_menu::adjust(hwnd, state, rect.right);
+        GetClientRect(hwnd, &mut rect);
         let visible = (*state).editor.borrow().status_visible();
         let status_height = if visible { 24 } else { 0 };
-        MoveWindow((*state).tabs, 0, 0, rect.right, 28, 1);
+        let button_width = rect.right.clamp(0, 72);
+        MoveWindow((*state).tabs, 0, 0, (rect.right - button_width).max(0), 28, 1);
+        MoveWindow((*state).tab_list, (rect.right - button_width).max(0), 0, button_width, 28, 1);
         MoveWindow(
             (*state).edit,
             0,
@@ -1786,6 +2362,44 @@ unsafe fn activate_tab(hwnd: HWND, state: *mut WindowData, tab_id: &str) -> bool
     }
 }
 
+unsafe fn show_window_tabs(hwnd: HWND, state: *mut WindowData) {
+    unsafe {
+        let (tabs, active) = {
+            let editor = (*state).editor.borrow();
+            let Some(window) = editor.windows().iter().find(|window| window.id == (*state).id) else { return; };
+            (window.tabs.iter().map(|tab| (tab.id.clone(), tab_title(tab))).collect::<Vec<_>>(), window.active_tab)
+        };
+        if tabs.is_empty() { return; }
+        let menu = CreatePopupMenu();
+        if menu.is_null() { alert(hwnd, "Could not open the tab list."); return; }
+        let mut populated = true;
+        for (index, (_, title)) in tabs.iter().enumerate() {
+            let text = title.replace('&', "&&");
+            if AppendMenuW(menu, MF_STRING | if index == active { MF_CHECKED } else { MF_UNCHECKED }, index + 1, wide(&text).as_ptr()) == 0 {
+                populated = false;
+                break;
+            }
+        }
+        if !populated {
+            DestroyMenu(menu);
+            alert(hwnd, "Could not build the tab list.");
+            return;
+        }
+        let mut bounds = std::mem::zeroed();
+        if GetWindowRect((*state).tab_list, &mut bounds) == 0 {
+            DestroyMenu(menu);
+            alert(hwnd, "Could not position the tab list.");
+            return;
+        }
+        let selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_LEFTBUTTON,
+            bounds.right, bounds.bottom, 0, hwnd, ptr::null());
+        DestroyMenu(menu);
+        if selected > 0 && IsWindow(hwnd) != 0 && data(hwnd) == state {
+            if let Some((tab_id, _)) = tabs.get(selected as usize - 1) { activate_tab(hwnd, state, tab_id); }
+        }
+    }
+}
+
 struct PendingEdit(HWND);
 impl Drop for PendingEdit {
     fn drop(&mut self) { unsafe { if !self.0.is_null() { DestroyWindow(self.0); } } }
@@ -1967,6 +2581,87 @@ unsafe fn insert_datetime(hwnd: HWND, state: *mut WindowData) -> Result<(), Stri
     }
 }
 
+unsafe fn format_inline(hwnd: HWND, state: *mut WindowData, style: rust_notepad::markdown_edit::InlineStyle) -> Result<(), String> {
+    unsafe {
+        if (*state).ime_composing.get() { return Err("Finish composing text before applying formatting.".into()); }
+        if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
+        let edit = (*state).edit;
+        let original = read_edit(edit).map_err(str::to_owned)?;
+        let plan = rust_notepad::markdown_edit::inline(&original, edit_selection(edit), style).map_err(str::to_owned)?;
+        apply_markdown_source_edit(hwnd, state, &original, plan)
+    }
+}
+
+unsafe fn apply_markdown_source_edit(hwnd: HWND, state: *mut WindowData, original: &str, plan: rust_notepad::markdown_edit::SourceEdit) -> Result<(), String> {
+    unsafe {
+        let edit = (*state).edit;
+        let mut units: Vec<u16> = original.encode_utf16().collect();
+        let (start, end) = (plan.range.0 as usize, plan.range.1 as usize);
+        if start > end || end > units.len() { return Err("The formatting range is invalid.".into()); }
+        units.splice(start..end, plan.replacement.encode_utf16());
+        let expected = String::from_utf16(&units).map_err(|_| "The selection splits a Unicode character.")?;
+        replace_verified(hwnd, state, (start, end), &plan.replacement, &expected, original)?;
+        SendMessageW(edit, EM_SETSEL, plan.selection.0 as usize, plan.selection.1 as isize);
+        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+        update_history_selection(state);
+        if !persist_edit(hwnd, state) { return Err("The formatted selection could not be saved in the NR session.".into()); }
+        SetFocus(edit);
+        Ok(())
+    }
+}
+
+unsafe fn format_heading_menu(hwnd: HWND, state: *mut WindowData) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { alert(hwnd, "Could not open heading options."); return; }
+        for (index, label) in ["Normal text", "Heading 1", "Heading 2", "Heading 3", "Heading 4", "Heading 5", "Heading 6"].into_iter().enumerate() {
+            if AppendMenuW(menu, MF_STRING, index + 1, wide(label).as_ptr()) == 0 {
+                DestroyMenu(menu); alert(hwnd, "Could not create heading options."); return;
+            }
+        }
+        if let Err(error) = menu_icons::apply_symbols(menu, &[0xE8A5, 0xE8D2, 0xE8D2, 0xE8D2, 0xE8D2, 0xE8D2, 0xE8D2]) { DestroyMenu(menu); alert(hwnd, error); return; }
+        let Some(rect) = format_menu::anchor_rect(hwnd, FORMAT_HEADING_ID) else { DestroyMenu(menu); alert(hwnd, "Could not position heading options."); return; };
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, rect.left, rect.bottom, 0, hwnd, ptr::null());
+        DestroyMenu(menu);
+        if choice == 0 || IsWindow(hwnd) == 0 || data(hwnd) != state { return; }
+        let result = (|| -> Result<(), String> {
+            if (*state).ime_composing.get() { return Err("Finish composing text before applying formatting.".into()); }
+            if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
+            let original = read_edit((*state).edit).map_err(str::to_owned)?;
+            let plan = rust_notepad::markdown_edit::heading(&original, edit_selection((*state).edit), (choice - 1) as u8).map_err(str::to_owned)?;
+            apply_markdown_source_edit(hwnd, state, &original, plan)
+        })();
+        if let Err(error) = result { alert(hwnd, &error); SetFocus((*state).edit); }
+    }
+}
+
+unsafe fn format_list_menu(hwnd: HWND, state: *mut WindowData) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() { alert(hwnd, "Could not open list options."); return; }
+        for (index, label) in ["Bulleted list", "Numbered list", "Task list"].into_iter().enumerate() {
+            if AppendMenuW(menu, MF_STRING, index + 1, wide(label).as_ptr()) == 0 {
+                DestroyMenu(menu); alert(hwnd, "Could not create list options."); return;
+            }
+        }
+        if let Err(error) = menu_icons::apply_symbols(menu, &[0xE8FD, 0xE8FD, 0xE73E]) { DestroyMenu(menu); alert(hwnd, error); return; }
+        let Some(rect) = format_menu::anchor_rect(hwnd, FORMAT_LIST_ID) else { DestroyMenu(menu); alert(hwnd, "Could not position list options."); return; };
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, rect.left, rect.bottom, 0, hwnd, ptr::null());
+        DestroyMenu(menu);
+        if choice == 0 || IsWindow(hwnd) == 0 || data(hwnd) != state { return; }
+        let style = match choice { 1 => rust_notepad::markdown_edit::ListStyle::Bulleted,
+            2 => rust_notepad::markdown_edit::ListStyle::Numbered, 3 => rust_notepad::markdown_edit::ListStyle::Task, _ => return };
+        let result = (|| -> Result<(), String> {
+            if (*state).ime_composing.get() { return Err("Finish composing text before applying formatting.".into()); }
+            if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
+            let original = read_edit((*state).edit).map_err(str::to_owned)?;
+            let plan = rust_notepad::markdown_edit::list(&original, edit_selection((*state).edit), style).map_err(str::to_owned)?;
+            apply_markdown_source_edit(hwnd, state, &original, plan)
+        })();
+        if let Err(error) = result { alert(hwnd, &error); SetFocus((*state).edit); }
+    }
+}
+
 unsafe fn change_line_endings(hwnd: HWND, state: *mut WindowData, ending: LineEnding) -> Result<(), String> {
     unsafe {
         if !(*state).display_safe.get() || !persist_edit(hwnd, state) { return Err("The current tab cannot be edited safely.".into()); }
@@ -2075,6 +2770,200 @@ unsafe fn open_goto(owner: HWND, state: *mut WindowData) -> Result<(), String> {
     }
 }
 
+struct LinkSnapshot { tab_id: String, source: String, selection: (u32, u32) }
+const LINK_DESTINATION_ID: usize = 701;
+
+unsafe fn open_link_dialog(owner: HWND, state: *mut WindowData) -> Result<(), String> {
+    unsafe {
+        if !(*state).link_dialog.is_null() { SetForegroundWindow((*state).link_dialog); return Ok(()); }
+        if (*state).ime_composing.get() { return Err("Finish composing text before inserting a link.".into()); }
+        if !(*state).display_safe.get() || !persist_edit(owner, state) { return Err("The current tab cannot be edited safely.".into()); }
+        let selection = edit_selection((*state).edit);
+        if selection.0 == selection.1 { return Err("Select the text to turn into a link.".into()); }
+        let snapshot = Box::new(LinkSnapshot {
+            tab_id: active_tab_id(state).ok_or("The current tab is no longer available.")?,
+            source: read_edit((*state).edit).map_err(str::to_owned)?,
+            selection,
+        });
+        let mut bounds = std::mem::zeroed();
+        if GetWindowRect(owner, &mut bounds) == 0 { return Err("Could not locate the editor window.".into()); }
+        let dialog = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            wide("RustNotepadLink").as_ptr(), wide("Insert link").as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_POPUP,
+            bounds.left + ((bounds.right - bounds.left - 480) / 2).max(0),
+            bounds.top + ((bounds.bottom - bounds.top - 150) / 2).max(0), 480, 150,
+            owner, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+        if dialog.is_null() { return Err("Could not open the link dialog.".into()); }
+        SetWindowLongPtrW(dialog, GWLP_USERDATA, Box::into_raw(snapshot) as isize);
+        (*state).link_dialog = dialog;
+        ShowWindow(dialog, SW_SHOW);
+        SetFocus(GetDlgItem(dialog, LINK_DESTINATION_ID as i32));
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn link_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                let instance = GetModuleHandleW(ptr::null());
+                let label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Link destination:").as_ptr(), WS_CHILD | WS_VISIBLE,
+                    16, 14, 430, 20, hwnd, ptr::null_mut(), instance, ptr::null());
+                let input = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), ptr::null(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 16, 37, 432, 25,
+                    hwnd, LINK_DESTINATION_ID as _, instance, ptr::null());
+                let insert = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Insert").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 272, 75, 84, 27,
+                    hwnd, IDOK as _, instance, ptr::null());
+                let cancel = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Cancel").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP, 364, 75, 84, 27, hwnd, IDCANCEL as _, instance, ptr::null());
+                if [label, input, insert, cancel].iter().any(|item| item.is_null()) { return -1; }
+                for item in [label, input, insert, cancel] { SendMessageW(item, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1); }
+                return 0;
+            }
+            WM_COMMAND if wparam & 0xffff == IDOK as usize => {
+                let snapshot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkSnapshot;
+                let owner = GetWindow(hwnd, GW_OWNER);
+                let state = if owner.is_null() { ptr::null_mut() } else { data(owner) };
+                if snapshot.is_null() || state.is_null() { return 0; }
+                let input = GetDlgItem(hwnd, LINK_DESTINATION_ID as i32);
+                let length = GetWindowTextLengthW(input);
+                if !(1..=8192).contains(&length) { alert(hwnd, "Enter a link destination of up to 8192 characters."); return 0; }
+                let mut buffer = vec![0u16; length as usize + 1];
+                if GetWindowTextW(input, buffer.as_mut_ptr(), buffer.len() as i32) != length { alert(hwnd, "Could not read the link destination."); return 0; }
+                let destination = match String::from_utf16(&buffer[..length as usize]) { Ok(value) => value, Err(_) => { alert(hwnd, "The link destination is not valid Unicode."); return 0; } };
+                let unchanged = active_tab_id(state).as_deref() == Some((*snapshot).tab_id.as_str())
+                    && read_edit((*state).edit).is_ok_and(|source| source == (*snapshot).source)
+                    && edit_selection((*state).edit) == (*snapshot).selection && !(*state).ime_composing.get();
+                if !unchanged { alert(hwnd, "The tab or selection changed. Close this dialog and select the text again."); return 0; }
+                let result = rust_notepad::markdown_edit::link(&(*snapshot).source, (*snapshot).selection, &destination)
+                    .map_err(str::to_owned).and_then(|plan| apply_markdown_source_edit(owner, state, &(*snapshot).source, plan));
+                if let Err(error) = result { alert(hwnd, &error); return 0; }
+                let edit = (*state).edit;
+                DestroyWindow(hwnd);
+                SetForegroundWindow(owner);
+                SetFocus(edit);
+                return 0;
+            }
+            WM_COMMAND if wparam & 0xffff == IDCANCEL as usize => { DestroyWindow(hwnd); return 0; }
+            WM_CLOSE => { DestroyWindow(hwnd); return 0; }
+            WM_NCDESTROY => {
+                let owner = GetWindow(hwnd, GW_OWNER);
+                if !owner.is_null() {
+                    let state = data(owner);
+                    if !state.is_null() && (*state).link_dialog == hwnd { (*state).link_dialog = ptr::null_mut(); }
+                }
+                let snapshot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkSnapshot;
+                if !snapshot.is_null() { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(snapshot)); }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+const TABLE_COLUMNS_ID: usize = 702;
+const TABLE_ROWS_ID: usize = 703;
+
+unsafe fn open_table_dialog(owner: HWND, state: *mut WindowData) -> Result<(), String> {
+    unsafe {
+        if !(*state).table_dialog.is_null() { SetForegroundWindow((*state).table_dialog); return Ok(()); }
+        if (*state).ime_composing.get() { return Err("Finish composing text before inserting a table.".into()); }
+        if !(*state).display_safe.get() || !persist_edit(owner, state) { return Err("The current tab cannot be edited safely.".into()); }
+        let snapshot = Box::new(LinkSnapshot {
+            tab_id: active_tab_id(state).ok_or("The current tab is no longer available.")?,
+            source: read_edit((*state).edit).map_err(str::to_owned)?,
+            selection: edit_selection((*state).edit),
+        });
+        rust_notepad::markdown_edit::table(&snapshot.source, snapshot.selection, 2, 2).map_err(str::to_owned)?;
+        let mut bounds = std::mem::zeroed();
+        if GetWindowRect(owner, &mut bounds) == 0 { return Err("Could not locate the editor window.".into()); }
+        let dialog = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            wide("RustNotepadTable").as_ptr(), wide("Insert table").as_ptr(), WS_CAPTION | WS_SYSMENU | WS_POPUP,
+            bounds.left + ((bounds.right - bounds.left - 340) / 2).max(0),
+            bounds.top + ((bounds.bottom - bounds.top - 180) / 2).max(0), 340, 180,
+            owner, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+        if dialog.is_null() { return Err("Could not open the table dialog.".into()); }
+        SetWindowLongPtrW(dialog, GWLP_USERDATA, Box::into_raw(snapshot) as isize);
+        (*state).table_dialog = dialog;
+        ShowWindow(dialog, SW_SHOW);
+        let input = GetDlgItem(dialog, TABLE_COLUMNS_ID as i32);
+        SetFocus(input);
+        SendMessageW(input, EM_SETSEL, 0, -1);
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn table_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                let instance = GetModuleHandleW(ptr::null());
+                let columns_label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Columns (1–12):").as_ptr(), WS_CHILD | WS_VISIBLE,
+                    16, 15, 150, 20, hwnd, ptr::null_mut(), instance, ptr::null());
+                let rows_label = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Body rows (1–20):").as_ptr(), WS_CHILD | WS_VISIBLE,
+                    170, 15, 150, 20, hwnd, ptr::null_mut(), instance, ptr::null());
+                let columns = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), wide("2").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+                    16, 38, 135, 25, hwnd, TABLE_COLUMNS_ID as _, instance, ptr::null());
+                let rows = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), wide("2").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+                    170, 38, 135, 25, hwnd, TABLE_ROWS_ID as _, instance, ptr::null());
+                let insert = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Insert").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 129, 92, 84, 27,
+                    hwnd, IDOK as _, instance, ptr::null());
+                let cancel = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Cancel").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP, 221, 92, 84, 27, hwnd, IDCANCEL as _, instance, ptr::null());
+                if [columns_label, rows_label, columns, rows, insert, cancel].iter().any(|item| item.is_null()) { return -1; }
+                for item in [columns_label, rows_label, columns, rows, insert, cancel] { SendMessageW(item, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1); }
+                return 0;
+            }
+            WM_COMMAND if wparam & 0xffff == IDOK as usize => {
+                let snapshot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkSnapshot;
+                let owner = GetWindow(hwnd, GW_OWNER);
+                let state = if owner.is_null() { ptr::null_mut() } else { data(owner) };
+                if snapshot.is_null() || state.is_null() { return 0; }
+                let number = |id| -> Option<usize> {
+                    let input = GetDlgItem(hwnd, id as i32);
+                    let length = GetWindowTextLengthW(input);
+                    if !(1..=2).contains(&length) { return None; }
+                    let mut buffer = [0u16; 3];
+                    if GetWindowTextW(input, buffer.as_mut_ptr(), buffer.len() as i32) != length { return None; }
+                    String::from_utf16(&buffer[..length as usize]).ok()?.parse().ok()
+                };
+                let (Some(columns), Some(rows)) = (number(TABLE_COLUMNS_ID), number(TABLE_ROWS_ID)) else {
+                    alert(hwnd, "Enter a valid number of columns and rows."); return 0;
+                };
+                let unchanged = active_tab_id(state).as_deref() == Some((*snapshot).tab_id.as_str())
+                    && read_edit((*state).edit).is_ok_and(|source| source == (*snapshot).source)
+                    && edit_selection((*state).edit) == (*snapshot).selection && !(*state).ime_composing.get();
+                if !unchanged { alert(hwnd, "The tab or selection changed. Close this dialog and select the insertion point again."); return 0; }
+                let result = rust_notepad::markdown_edit::table(&(*snapshot).source, (*snapshot).selection, columns, rows)
+                    .map_err(str::to_owned).and_then(|plan| apply_markdown_source_edit(owner, state, &(*snapshot).source, plan));
+                if let Err(error) = result { alert(hwnd, &error); return 0; }
+                let edit = (*state).edit;
+                DestroyWindow(hwnd);
+                SetForegroundWindow(owner);
+                SetFocus(edit);
+                return 0;
+            }
+            WM_COMMAND if wparam & 0xffff == IDCANCEL as usize => { DestroyWindow(hwnd); return 0; }
+            WM_CLOSE => { DestroyWindow(hwnd); return 0; }
+            WM_NCDESTROY => {
+                let owner = GetWindow(hwnd, GW_OWNER);
+                if !owner.is_null() {
+                    let state = data(owner);
+                    if !state.is_null() && (*state).table_dialog == hwnd { (*state).table_dialog = ptr::null_mut(); }
+                }
+                let snapshot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkSnapshot;
+                if !snapshot.is_null() { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); drop(Box::from_raw(snapshot)); }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 unsafe extern "system" fn goto_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -2150,6 +3039,7 @@ unsafe fn close_tab_request(hwnd: HWND, state: *mut WindowData, tab_id: &str) {
                 .map(|tab| (tab.dirty, tab_title(tab)))
         };
         let Some((dirty, label)) = details else { return; };
+        let _suspended_pins = if dirty { Some(SuspendedSearchPins::new()) } else { None };
         let discard = if dirty {
             let label = label.strip_prefix("● ").unwrap_or(&label);
             let prompt = format!("Save changes to \"{label}\" before closing?");
@@ -2175,6 +3065,8 @@ unsafe fn close_tab_request(hwnd: HWND, state: *mut WindowData, tab_id: &str) {
         if result.is_ok() {
             HISTORIES.with(|histories| { histories.borrow_mut().remove(tab_id); });
             spelling_ui::forget_tab(tab_id);
+            if last { preserve_pinned_searches(hwnd); }
+            refresh_all_tab_searches();
         }
         match result {
             Ok(()) if last => { DestroyWindow(hwnd); }
@@ -2224,6 +3116,12 @@ unsafe extern "system" fn window_proc(
                 }
                 return 0;
             }
+            WM_SETFOCUS => {
+                if !(*state).edit.is_null() && IsWindowEnabled((*state).edit) != 0 {
+                    SetFocus((*state).edit);
+                    return 0;
+                }
+            }
             WM_SIZE => {
                 if !(*state).edit.is_null() {
                     layout(hwnd, state);
@@ -2252,9 +3150,13 @@ unsafe extern "system" fn window_proc(
                     return (*state).brushes[1] as isize;
                 }
             }
+            WM_MEASUREITEM => {
+                if lparam != 0 && format_menu::measure(&mut *(lparam as *mut MEASUREITEMSTRUCT)) { return 1; }
+            }
             WM_DRAWITEM => {
                 if lparam != 0 {
                     let draw = &*(lparam as *const DRAWITEMSTRUCT);
+                    if format_menu::draw(draw) { return 1; }
                     if draw.CtlType == ODT_TAB && draw.CtlID == TAB_ID as u32
                         && !(*state).brushes[0].is_null() {
                         draw_tab(state, draw);
@@ -2262,6 +3164,21 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             }
+            WM_NCMOUSEMOVE => { format_menu::mouse_move(hwnd, state); }
+            WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN => { format_menu::hide_tip(hwnd, state); }
+            WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => { format_menu::hide_tip(hwnd, state); }
+            WM_ACTIVATEAPP if wparam == 0 => { format_menu::hide_tip(hwnd, state); }
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if menu_icons::refresh_colors() {
+                    MENU_COLOR_WARNING.with(|warning| warning.set(false));
+                    DrawMenuBar(hwnd);
+                } else if MENU_COLOR_WARNING.with(|warning| !warning.replace(true)) {
+                    alert(hwnd, "Could not update menu icons for the Windows color change.");
+                }
+            }
+            WM_ENTERMENULOOP => { (*state).format_menu_active.set(true); format_menu::hide_tip(hwnd, state); }
+            WM_EXITMENULOOP => { (*state).format_menu_active.set(false); layout(hwnd, state); }
+            WM_TIMER => { if format_menu::timer(hwnd, state, wparam) { return 0; } }
             APP_THEME_CHANGED => {
                 let theme = (*state).editor.borrow().theme();
                 if !apply_theme(hwnd, state, theme) {
@@ -2330,6 +3247,9 @@ unsafe extern "system" fn window_proc(
                     CheckMenuRadioItem(theme_menu, CMD_THEME_LIGHT as u32, CMD_THEME_GRAY as u32, selected as u32, MF_BYCOMMAND);
                 }
                 if wparam == settings_menu as usize {
+                    if let Ok(enabled) = (*state).editor.borrow().resident_enabled() {
+                        CheckMenuItem(settings_menu, CMD_RESIDENT as u32, MF_BYCOMMAND | if enabled { MF_CHECKED } else { MF_UNCHECKED });
+                    }
                     if let Ok((name, executable, database)) = startup_context() {
                         if let Ok(status) = startup::status(&name, &executable, &database) {
                             CheckMenuItem(
@@ -2357,6 +3277,23 @@ unsafe extern "system" fn window_proc(
                         }
                         PostMessageW(hwnd, APP_SAVE_EDIT, 0, 0);
                     }
+                } else if id == FORMAT_HEADING_ID && code == BN_CLICKED as usize {
+                    format_heading_menu(hwnd, state);
+                } else if id == FORMAT_LIST_ID && code == BN_CLICKED as usize {
+                    format_list_menu(hwnd, state);
+                } else if id == FORMAT_LINK_ID && code == BN_CLICKED as usize {
+                    if let Err(error) = open_link_dialog(hwnd, state) { alert(hwnd, &error); }
+                } else if id == FORMAT_TABLE_ID && code == BN_CLICKED as usize {
+                    if let Err(error) = open_table_dialog(hwnd, state) { alert(hwnd, &error); }
+                } else if (FORMAT_BOLD_ID..=FORMAT_STRIKE_ID).contains(&id) && (code == BN_CLICKED as usize || code == 1) {
+                    let style = match id {
+                        FORMAT_BOLD_ID => rust_notepad::markdown_edit::InlineStyle::Bold,
+                        FORMAT_ITALIC_ID => rust_notepad::markdown_edit::InlineStyle::Italic,
+                        _ => rust_notepad::markdown_edit::InlineStyle::Strikethrough,
+                    };
+                    if let Err(error) = format_inline(hwnd, state, style) { alert(hwnd, &error); SetFocus((*state).edit); }
+                } else if id == TAB_LIST_ID && code == BN_CLICKED as usize {
+                    show_window_tabs(hwnd, state);
                 } else if (CMD_UNDO..=CMD_SELECT_ALL).contains(&id) {
                     let edit = (*state).edit;
                     match id {
@@ -2519,6 +3456,23 @@ unsafe extern "system" fn window_proc(
                             Ok(None) => {}
                             Err(error) => alert(hwnd, &error),
                         }
+                    }
+                } else if id == CMD_RESIDENT {
+                    let current = (*state).editor.borrow().resident_enabled();
+                    match current.and_then(|enabled| (*state).editor.borrow_mut().set_resident_enabled(!enabled).map(|()| !enabled)) {
+                        Ok(enabled) => {
+                            RESIDENT_PREFERENCE.with(|value| value.set(enabled));
+                            let host = RESIDENT_HOST.with(Cell::get);
+                            if enabled {
+                                let added = !host.is_null() && tray_icon(host, true);
+                                TRAY_ACTIVE.with(|value| value.set(added));
+                                if !added { alert(hwnd, "NR could not create its notification icon. Closing the last editor will exit NR until the icon is available."); }
+                            } else {
+                                if TRAY_ACTIVE.with(Cell::get) && !host.is_null() { tray_icon(host, false); }
+                                TRAY_ACTIVE.with(|value| value.set(false));
+                            }
+                        }
+                        Err(error) => alert(hwnd, &format!("Could not change the resident setting: {error}")),
                     }
                 } else if id == CMD_STARTUP {
                     match startup_context().and_then(|(name, executable, database)| {
@@ -2696,6 +3650,8 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_NCDESTROY => {
+                format_menu::hide_tip(hwnd, state);
+                if !(*state).format_tip.is_null() && IsWindow((*state).format_tip) != 0 { DestroyWindow((*state).format_tip); }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if !(*state).font.is_null() {
                     DeleteObject((*state).font);
@@ -2706,7 +3662,11 @@ unsafe extern "system" fn window_proc(
                 WINDOWS.with(|count| {
                     let remaining = count.get().saturating_sub(1);
                     count.set(remaining);
-                    if remaining == 0 {
+                    if remaining == 0 && TRAY_ACTIVE.with(Cell::get) && !tray_available(RESIDENT_HOST.with(Cell::get)) {
+                        TRAY_ACTIVE.with(|active| active.set(false));
+                        alert(ptr::null_mut(), "NR's notification icon is unavailable. NR will exit after preserving the session.");
+                    }
+                    if remaining == 0 && !TRAY_ACTIVE.with(Cell::get) {
                         PostQuitMessage(0);
                     }
                 });
@@ -2746,22 +3706,25 @@ unsafe fn editor_window(id: &str) -> HWND {
 unsafe fn open_tab_search(owner: HWND, editor: SharedEditor) -> Result<(), String> {
     unsafe {
         let theme = editor.borrow().theme();
+        let settings = editor.borrow().all_tabs_settings().map_err(|error| error.to_string())?;
         let brushes = create_theme_brushes(theme).ok_or("Could not create search window colors")?;
         let state = Box::new(SearchData {
             editor, search: ptr::null_mut(), label: ptr::null_mut(), list: ptr::null_mut(), count: ptr::null_mut(),
-            open: ptr::null_mut(), close: ptr::null_mut(), font: ptr::null_mut(), theme, brushes,
+            open: ptr::null_mut(), close: ptr::null_mut(), pin: ptr::null_mut(), close_tab: ptr::null_mut(), settings, list_width: 0, saved_on_close: false,
+            font: ptr::null_mut(), theme, brushes,
             rows: Vec::new(), visible: Vec::new(), sort_column: 2, ascending: true,
             has_snapshot: false, incomplete: false, initialized: false,
         });
         let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(0, wide("RustNotepadTabSearch").as_ptr(), wide("All Tabs").as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 760, 600,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, settings.width, settings.height,
             owner, ptr::null_mut(), GetModuleHandleW(ptr::null()), raw.cast());
         if hwnd.is_null() {
             drop(Box::from_raw(raw));
             return Err("Could not open the tab search window".into());
         }
         ShowWindow(hwnd, SW_SHOW);
+        if settings.keep_open { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         if !(*raw).has_snapshot { refresh_search(raw, true); }
         SetFocus((*raw).search);
         Ok(())
@@ -2776,10 +3739,56 @@ unsafe fn search_layout(hwnd: HWND, state: *mut SearchData) {
         let bottom = rect.bottom;
         MoveWindow((*state).label, 12, 10, width, 20, 1);
         MoveWindow((*state).search, 12, 31, width, 28, 1);
-        MoveWindow((*state).list, 12, 67, width, (bottom - 119).max(1), 1);
-        MoveWindow((*state).count, 12, bottom - 40, (width - 230).max(1), 28, 1);
+        MoveWindow((*state).list, 12, 67, width, (bottom - 152).max(1), 1);
+        MoveWindow((*state).count, 12, bottom - 76, (rect.right - 170).max(1), 28, 1);
+        MoveWindow((*state).pin, rect.right - 152, bottom - 76, 140, 28, 1);
+        MoveWindow((*state).close_tab, rect.right - 390, bottom - 42, 160, 30, 1);
         MoveWindow((*state).open, rect.right - 220, bottom - 42, 126, 30, 1);
         MoveWindow((*state).close, rect.right - 86, bottom - 42, 74, 30, 1);
+        let mut list_rect = std::mem::zeroed();
+        GetClientRect((*state).list, &mut list_rect);
+        let available = (list_rect.right - GetSystemMetrics(SM_CXVSCROLL)).max(3);
+        if (*state).list_width == 0 {
+            // Recover old layouts where every saved column became unusably
+            // narrow; retain deliberate widths, including individual hidden columns.
+            if (*state).settings.columns.iter().all(|width| *width <= 24) {
+                let defaults = rust_notepad::workspace::AllTabsSettings::default().columns;
+                let total: i32 = defaults.iter().sum();
+                let first = available * defaults[0] / total;
+                let second = available * defaults[1] / total;
+                for (index, value) in [first, second, available - first - second].into_iter().enumerate() {
+                    SendMessageW((*state).list, LVM_SETCOLUMNWIDTH, index, value as isize);
+                }
+            }
+            (*state).list_width = available;
+        } else if available != (*state).list_width {
+            let widths = [0, 1, 2].map(|column| SendMessageW((*state).list, LVM_GETCOLUMNWIDTH, column, 0).max(1) as i64);
+            let sum: i64 = widths.iter().sum();
+            let target = (sum + i64::from(available - (*state).list_width)).clamp(3, 32767);
+            let first = ((target * widths[0]) / sum).clamp(1, target - 2) as i32;
+            let second = ((target * widths[1]) / sum).clamp(1, target - i64::from(first) - 1) as i32;
+            for (index, value) in [first, second, target as i32 - first - second].into_iter().enumerate() {
+                SendMessageW((*state).list, LVM_SETCOLUMNWIDTH, index, value as isize);
+            }
+            (*state).list_width = available;
+        }
+    }
+}
+
+unsafe fn save_search_settings(hwnd: HWND, state: *mut SearchData) -> Result<(), String> {
+    unsafe {
+        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut placement) == 0 { return Err("Could not read All Tabs window size.".into()); }
+        let rect = placement.rcNormalPosition;
+        let columns = [0, 1, 2].map(|column| SendMessageW((*state).list, LVM_GETCOLUMNWIDTH, column, 0) as i32);
+        let settings = rust_notepad::workspace::AllTabsSettings {
+            width: (rect.right - rect.left).max(420), height: (rect.bottom - rect.top).max(300), columns,
+            keep_open: SendMessageW((*state).pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
+        };
+        (*state).editor.borrow_mut().set_all_tabs_settings(settings).map_err(|error| error.to_string())?;
+        (*state).settings = settings;
+        Ok(())
     }
 }
 
@@ -2862,7 +3871,11 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
         (*state).incomplete = incomplete;
         let selection = selected_id.and_then(|(window, tab)| (&(*state).visible).iter().position(|index| {
             let row = &(&(*state).rows)[*index]; row.window_id == window && row.tab_id == tab
-        })).or_else(|| if (*state).visible.is_empty() { None } else { Some(0) });
+        })).or_else(|| {
+            if (*state).visible.is_empty() { None }
+            else if rebuild && selected >= 0 { Some((selected as usize).min((*state).visible.len() - 1)) }
+            else { Some(0) }
+        });
         if let Some(index) = selection {
             item.state = LVIS_SELECTED | LVIS_FOCUSED;
             SendMessageW((*state).list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
@@ -2871,6 +3884,7 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
         SendMessageW((*state).list, WM_SETREDRAW, 1, 0);
         InvalidateRect((*state).list, ptr::null(), 1);
         EnableWindow((*state).open, selection.is_some() as i32);
+        EnableWindow((*state).close_tab, selection.is_some() as i32);
         let count = if incomplete { format!("{} tabs shown; list incomplete", (*state).visible.len()) }
                     else { format!("{} tabs", (*state).visible.len()) };
         SetWindowTextW((*state).count, wide(&count).as_ptr());
@@ -2903,12 +3917,41 @@ unsafe fn open_search_row(hwnd: HWND, state: *mut SearchData, selected: usize) {
             let target_state = data(target);
             if target_state.is_null() || !activate_tab(target, target_state, &tab_id) { return; }
         }
-        DestroyWindow(hwnd);
+        let keep_open = SendMessageW((*state).pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+        if !keep_open {
+            if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); return; }
+            (*state).saved_on_close = true;
+            DestroyWindow(hwnd);
+        }
         if IsIconic(target) != 0 { ShowWindow(target, SW_RESTORE); }
         else { ShowWindow(target, SW_SHOW); }
         SetForegroundWindow(target);
         let target_state = data(target);
         if !target_state.is_null() { SetFocus((*target_state).edit); }
+    }
+}
+
+unsafe fn close_search_result(hwnd: HWND, state: *mut SearchData) {
+    unsafe {
+        let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        if selected < 0 { return; }
+        let Some(index) = (&(*state).visible).get(selected as usize).copied() else { return; };
+        let Some(row) = (&(*state).rows).get(index) else { return; };
+        let window_id = row.window_id.clone();
+        let tab_id = row.tab_id.clone();
+        let editor = (*state).editor.clone();
+        let mut target = editor_window(&window_id);
+        if target.is_null() {
+            let result = editor.borrow_mut().select_tab(&window_id, &tab_id);
+            if let Err(error) = result { alert(hwnd, &error.to_string()); refresh_search(state, true); return; }
+            if let Err(error) = create_window(editor, window_id.clone()) { alert(hwnd, &error); return; }
+            target = editor_window(&window_id);
+            if target.is_null() { alert(hwnd, "The selected window could not be opened."); return; }
+        }
+        let target_state = data(target);
+        if target_state.is_null() { return; }
+        close_tab_request(target, target_state, &tab_id);
+        // Closing the last tab may also destroy the owner and this dialog.
     }
 }
 
@@ -2938,17 +3981,23 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     hwnd, IDOK as _, instance, ptr::null());
                 (*state).close = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Close").as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 74, 30, hwnd, IDCANCEL as _, instance, ptr::null());
-                if [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close].iter().any(|handle| handle.is_null()) {
+                (*state).pin = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Keep on top").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, 0, 140, 28,
+                    hwnd, SEARCH_PIN_ID as _, instance, ptr::null());
+                (*state).close_tab = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Close selected tab").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 160, 30,
+                    hwnd, SEARCH_CLOSE_TAB_ID as _, instance, ptr::null());
+                if [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab].iter().any(|handle| handle.is_null()) {
                     return -1;
                 }
                 (*state).font = CreateFontW(-16, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
                     DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
                 if (*state).font.is_null() { return -1; }
-                for control in [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close] {
+                for control in [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab] {
                     SendMessageW(control, WM_SETFONT, (*state).font as usize, 1);
                 }
                 SendMessageW((*state).list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                for (index, (label, width)) in [("Tab", 275), ("File path", 290), ("Window", 95)].iter().enumerate() {
+                for (index, (label, width)) in [("Tab", (*state).settings.columns[0]), ("File path", (*state).settings.columns[1]), ("Window", (*state).settings.columns[2])].iter().enumerate() {
                     let mut text = wide(label);
                     let mut column: LVCOLUMNW = std::mem::zeroed();
                     column.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -2956,6 +4005,8 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     column.cx = *width;
                     if SendMessageW((*state).list, LVM_INSERTCOLUMNW, index, &column as *const _ as isize) < 0 { return -1; }
                 }
+                SendMessageW((*state).pin, BM_SETCHECK, if (*state).settings.keep_open { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
+                SetWindowTheme((*state).pin, wide("").as_ptr(), wide("").as_ptr());
                 search_table_theme(state);
                 search_sort_indicator(state);
                 SendMessageW((*state).search, EM_SETCUEBANNER, 0, wide("Search tabs and file paths").as_ptr() as isize);
@@ -2970,8 +4021,10 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 info.ptMinTrackSize.y = 300;
                 return 0;
             }
-            WM_SIZE => { if (*state).initialized { search_layout(hwnd, state); } return 0; }
+            WM_SIZE => { if (*state).initialized && wparam != SIZE_MINIMIZED as usize { search_layout(hwnd, state); } return 0; }
+            WM_EXITSIZEMOVE => { if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); } return 0; }
             WM_ACTIVATE => { if (*state).initialized && (wparam & 0xffff) != WA_INACTIVE as usize { refresh_search(state, true); } }
+            APP_SEARCH_REFRESH => { refresh_search(state, true); return 0; }
             WM_ERASEBKGND => {
                 let mut rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
@@ -2980,7 +4033,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
                 let colors = palette((*state).theme);
-                let is_label = lparam as HWND == (*state).count || lparam as HWND == (*state).label;
+                let is_label = lparam as HWND == (*state).count || lparam as HWND == (*state).label || lparam as HWND == (*state).pin;
                 let index = if is_label { 1 } else { 0 };
                 SetTextColor(wparam as _, colors.text);
                 SetBkColor(wparam as _, colors.colors[index]);
@@ -3003,8 +4056,14 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
                 if id == SEARCH_EDIT_ID && code == EN_CHANGE as usize { refresh_search(state, false); }
+                else if id == SEARCH_PIN_ID && code == BN_CLICKED as usize {
+                    let topmost = if SendMessageW((*state).pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                    SetWindowPos(hwnd, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); }
+                }
+                else if id == SEARCH_CLOSE_TAB_ID && code == BN_CLICKED as usize { close_search_result(hwnd, state); }
                 else if id == IDOK as usize { open_search_result(hwnd, state); }
-                else if id == IDCANCEL as usize { DestroyWindow(hwnd); }
+                else if id == IDCANCEL as usize { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
                 return 0;
             }
             WM_NOTIFY if lparam != 0 => {
@@ -3048,11 +4107,13 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 if header.code == LVN_ITEMCHANGED {
                     let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                     EnableWindow((*state).open, i32::from(selected >= 0));
+                    EnableWindow((*state).close_tab, i32::from(selected >= 0));
                     return 0;
                 }
                 return 0;
             }
-            WM_CLOSE => { DestroyWindow(hwnd); return 0; }
+            WM_CLOSE => { if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); } else { (*state).saved_on_close = true; DestroyWindow(hwnd); } return 0; }
+            WM_DESTROY => { if (*state).initialized && !(*state).saved_on_close { if let Err(error) = save_search_settings(hwnd, state) { alert(ptr::null_mut(), &format!("Could not remember All Tabs layout: {error}")); } } return 0; }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if (*state).initialized { drop(Box::from_raw(state)); }
@@ -3286,7 +4347,7 @@ unsafe fn choose_file(hwnd: HWND) -> Result<Option<PathBuf>, String> {
 
 unsafe fn save_current(hwnd: HWND, state: *mut WindowData, force_save_as: bool) -> bool {
     unsafe {
-        let (tab_id, has_path) = {
+        let (tab_id, existing_path) = {
             let editor = (*state).editor.borrow();
             let window = editor
                 .windows()
@@ -3294,15 +4355,15 @@ unsafe fn save_current(hwnd: HWND, state: *mut WindowData, force_save_as: bool) 
                 .find(|window| window.id == (*state).id)
                 .expect("existing window");
             let tab = &window.tabs[window.active_tab];
-            (tab.id.clone(), tab.path.is_some())
+            (tab.id.clone(), tab.path.clone())
         };
-        let result = if force_save_as || !has_path {
+        let choose_target = || -> Option<(PathBuf, bool)> {
             let path = match choose_save_file(hwnd) {
                 Ok(Some(path)) => path,
-                Ok(None) => return false,
+                Ok(None) => return None,
                 Err(error) => {
                     alert(hwnd, &error);
-                    return false;
+                    return None;
                 }
             };
             let exists = path.exists();
@@ -3314,14 +4375,34 @@ unsafe fn save_current(hwnd: HWND, state: *mut WindowData, force_save_as: bool) 
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                 ) != IDYES
             {
-                return false;
+                return None;
             }
+            Some((path, exists))
+        };
+        let save_as = |path: &std::path::Path, overwrite| {
             (*state)
                 .editor
                 .borrow_mut()
-                .save_as(&(*state).id, &tab_id, &path, exists)
+                .save_as(&(*state).id, &tab_id, path, overwrite)
+        };
+        let result = if force_save_as || existing_path.is_none() {
+            let Some((path, exists)) = choose_target() else { return false; };
+            save_as(&path, exists)
         } else {
-            (*state).editor.borrow_mut().save(&(*state).id, &tab_id)
+            let result = (*state).editor.borrow_mut().save(&(*state).id, &tab_id);
+            if matches!(result, Err(rust_notepad::editor::EditorError::NoBaseline)) {
+                let path = existing_path.as_ref().expect("existing path was checked");
+                let message = format!("NR cannot verify which version of this file the tab was based on. The file on disk may contain different changes.\r\n\r\n{}\r\n\r\nYes: Replace the file with this tab.\r\nNo: Choose a different file with Save As.\r\nCancel: Keep editing without saving.", path.display());
+                match MessageBoxW(hwnd, wide(&message).as_ptr(), wide("Confirm file replacement").as_ptr(),
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) {
+                    IDYES => save_as(path, true),
+                    IDNO => {
+                        let Some((path, exists)) = choose_target() else { return false; };
+                        save_as(&path, exists)
+                    }
+                    _ => return false,
+                }
+            } else { result }
         };
         match result {
             Ok(warning) => {

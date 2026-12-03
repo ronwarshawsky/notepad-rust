@@ -10,8 +10,17 @@ try {
     $installedExe = Join-Path $install 'rust-notepad.exe'
     $buildExe = Join-Path $target 'nr-deploy-build\x86_64-pc-windows-msvc\release\rust-notepad.exe'
     $sessionId = (Get-Process -Id $PID).SessionId
-    if (@(Get-Process -Name 'rust-notepad' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $sessionId).Count -gt 0) {
-        Write-Host 'NR is already running in this Windows session.'
+    $sessionArgs = if ($env:NR_SESSION_PATH) { @('--session-path', ('"' + [IO.Path]::GetFullPath($env:NR_SESSION_PATH) + '"')) } else { @() }
+    $running = @(Get-Process -Name 'rust-notepad' -ErrorAction SilentlyContinue | Where-Object SessionId -eq $sessionId)
+    if ($running.Count -gt 1) { throw 'More than one NR process is present in this Windows session; cannot identify the resident session.' }
+    if ($running.Count -eq 1) {
+        $runningExe = $running[0].Path
+        $requestParams = @{ FilePath = $runningExe; WorkingDirectory = (Split-Path -Parent $runningExe); PassThru = $true; ErrorAction = 'Stop' }
+        if ($sessionArgs.Count -gt 0) { $requestParams.ArgumentList = $sessionArgs }
+        $request = Start-Process @requestParams
+        if (-not $request.WaitForExit(15000)) { throw 'NR did not acknowledge the request to open its windows. Check for an NR error dialog.' }
+        if ($request.ExitCode -ne 0) { throw "NR did not open the requested session (exit code $($request.ExitCode))." }
+        Write-Host 'Requested the running NR session to open its windows.'
         exit 0
     }
     if (Test-Path -LiteralPath $installedExe -PathType Leaf) { $exe = $installedExe } else {
@@ -40,7 +49,9 @@ try {
         }
         if ((Get-NRSha256 $exe) -ne $digest) { throw 'The cached NR executable does not match the release build.' }
     }
-    $process = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru -ErrorAction Stop
+    $startParams = @{ FilePath = $exe; WorkingDirectory = (Split-Path -Parent $exe); PassThru = $true; ErrorAction = 'Stop' }
+    if ($sessionArgs.Count -gt 0) { $startParams.ArgumentList = $sessionArgs }
+    $process = Start-Process @startParams
     if ($process.WaitForExit(1500)) { throw "NR exited immediately with code $($process.ExitCode)." }
     Write-Host "NR started (PID $($process.Id)): $exe"
     exit 0

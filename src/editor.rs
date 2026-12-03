@@ -2,7 +2,7 @@
 use crate::{
     font::EditorFont, text_file::Encoding,
     theme::Theme,
-    workspace::{Store, StoreError, Tab, Window},
+    workspace::{AllTabsSettings, Store, StoreError, Tab, Window},
 };
 use std::{error::Error, fmt, path::Path};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -79,6 +79,17 @@ impl Editor {
         Ok(Self { store, windows, theme, status_visible, font })
     }
     pub fn theme(&self) -> Theme { self.theme }
+    /// The native edit control cannot safely render embedded NUL characters.
+    pub fn validate_for_display(&self) -> Result<(), EditorError> {
+        if self.windows.iter().any(|window| window.tabs.iter().any(|tab| tab.text.contains('\0'))) {
+            return Err(EditorError::UnsupportedText);
+        }
+        Ok(())
+    }
+    pub fn resident_enabled(&self) -> Result<bool, EditorError> { Ok(self.store.resident_enabled()?) }
+    pub fn set_resident_enabled(&mut self, enabled: bool) -> Result<(), EditorError> { Ok(self.store.set_resident_enabled(enabled)?) }
+    pub fn all_tabs_settings(&self) -> Result<AllTabsSettings, EditorError> { Ok(self.store.all_tabs_settings()?) }
+    pub fn set_all_tabs_settings(&mut self, settings: AllTabsSettings) -> Result<(), EditorError> { Ok(self.store.set_all_tabs_settings(settings)?) }
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), EditorError> {
         self.store.set_theme(theme)?;
         self.theme = theme;
@@ -438,10 +449,10 @@ impl Editor {
             .ok_or(EditorError::TabNotFound)?;
         let tab = &self.windows[index].tabs[tab_index];
         let path = tab.path.clone().ok_or(EditorError::NoFilePath)?;
-        let baseline = tab.baseline.ok_or(EditorError::NoBaseline)?;
         if !tab.dirty {
             return Ok(None);
         }
+        let baseline = tab.baseline.ok_or(EditorError::NoBaseline)?;
         let bytes = crate::text_file::TextFile {
             text: tab.text.clone(),
             encoding: tab.encoding,

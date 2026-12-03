@@ -1,8 +1,57 @@
 use rust_notepad::{
     text_file::Encoding,
-    workspace::{Store, StoreError, Tab, Window},
+    workspace::{AllTabsSettings, Store, StoreError, Tab, Window},
 };
 use std::{path::PathBuf, process::Command};
+
+#[test]
+#[ntest::timeout(15000)]
+fn migrates_existing_session_and_remembers_all_tabs_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layout.sqlite");
+    {
+        let mut store = Store::open(&path).unwrap();
+        let mut saved_window = window(4, 1);
+        store.save_window(&mut saved_window).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE all_tabs_settings; PRAGMA user_version=7;").unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.all_tabs_settings().unwrap(), AllTabsSettings::default());
+    assert_eq!(store.load().unwrap()[0].tabs[0].text, "unsaved 4/0\r\n🦀");
+    let settings = AllTabsSettings { width: 1200, height: 800, columns: [400, 520, 180], keep_open: true };
+    store.set_all_tabs_settings(settings).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.all_tabs_settings().unwrap(), settings);
+    let invalid = AllTabsSettings { width: 100, ..settings };
+    assert!(store.set_all_tabs_settings(invalid).is_err());
+    assert_eq!(store.all_tabs_settings().unwrap(), settings);
+}
+
+#[test]
+#[ntest::timeout(30000)]
+fn migrates_resident_setting_enabled_and_persists_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("session.sqlite");
+    {
+        let mut editor = rust_notepad::editor::Editor::open(&database).unwrap();
+        editor.new_window().unwrap();
+    }
+    {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("DROP TABLE resident_settings; PRAGMA user_version=8;").unwrap();
+    }
+    {
+        let mut editor = rust_notepad::editor::Editor::open(&database).unwrap();
+        assert!(editor.resident_enabled().unwrap());
+        editor.set_resident_enabled(false).unwrap();
+        assert_eq!(editor.windows().len(), 1);
+    }
+    assert!(!rust_notepad::editor::Editor::open(&database).unwrap().resident_enabled().unwrap());
+}
 
 fn window(id: usize, count: usize) -> Window {
     Window {
@@ -201,7 +250,7 @@ fn migrates_previous_session_schema_without_losing_unsaved_text() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -250,7 +299,7 @@ fn migrates_version_two_and_preserves_the_saved_file_baseline() {
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -368,5 +417,5 @@ fn upgrades_version_six_without_changing_unsaved_tabs_or_settings() {
     assert!(store.recent_files().unwrap().is_empty());
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0)).unwrap(), 7);
+    assert_eq!(conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0)).unwrap(), 9);
 }

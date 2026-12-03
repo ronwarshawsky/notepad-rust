@@ -1,8 +1,41 @@
 use rust_notepad::{
-    editor::Editor,
+    editor::{Editor, EditorError},
     file_save::{self, SaveError},
+    text_file::Encoding,
+    workspace::{Store, Tab, Window},
 };
 use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+#[test]
+#[ntest::timeout(15000)]
+fn unknown_imported_baseline_requires_explicit_replacement_then_tracks_new_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("recovered.cmd");
+    let session = dir.path().join("session.sqlite");
+    std::fs::write(&target, b"file on disk").unwrap();
+    {
+        let mut store = Store::open(&session).unwrap();
+        let mut window = Window { id: "w".into(), revision: 0, x: 100, y: 100, width: 500, height: 400,
+            active_tab: 0, word_wrap: false, tabs: vec![Tab { id: "t".into(), path: Some(target.clone()),
+                text: "recovered edit".into(), encoding: Encoding::Utf8, dirty: true, baseline: None,
+                label: None, selection_start: 0, selection_end: 0 }, Tab { id: "clean".into(), path: Some(target.clone()),
+                text: "file on disk".into(), encoding: Encoding::Utf8, dirty: false, baseline: None,
+                label: None, selection_start: 0, selection_end: 0 }] };
+        store.save_window(&mut window).unwrap();
+    }
+    let mut editor = Editor::open(&session).unwrap();
+    assert!(editor.save("w", "clean").is_ok(), "an unchanged tab does not need a baseline to do nothing");
+    assert!(matches!(editor.save("w", "t"), Err(EditorError::NoBaseline)));
+    assert_eq!(std::fs::read(&target).unwrap(), b"file on disk");
+    editor.save_as("w", "t", &target, true).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"recovered edit");
+    assert!(!editor.windows()[0].tabs[0].dirty);
+    assert!(editor.windows()[0].tabs[0].baseline.is_some());
+    editor.edit("w", "t", "new edit".into(), 0, 0).unwrap();
+    std::fs::write(&target, b"external change").unwrap();
+    assert!(matches!(editor.save("w", "t"), Err(EditorError::Save(SaveError::ChangedExternally))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"external change");
+}
 
 #[test]
 #[ntest::timeout(15000)]
