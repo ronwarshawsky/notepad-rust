@@ -92,9 +92,9 @@ If the session database is missing or damaged, NR offers its verified recovery p
 
 ## Scalability and performance
 
-In one background-desktop run on the development workstation, a release build of NR reopened a synthetic session of **100 windows with 100 tabs each** and inspected each window's active tab in approximately **5.6 seconds** after restart. A separate **11.8-second** measurement covered the first launch, inspecting the windows, closing them to the resident host, reopening them, and inspecting them again. Listing and filtering the 10,000 tabs took approximately **0.16 seconds** in that run. Each synthetic tab contained a short text label. These are single-run observations, not general performance guarantees. The tests are in [gui_runtime.rs](tests/gui_runtime.rs).
+In a background-desktop test on one Windows workstation, NR restored a synthetic session of **100 windows with 100 tabs each** in a median of **7.18 seconds** across three forced-restart runs. The test inspected every window's active text and tab count; the resulting session databases contained all 10,000 expected text labels. Median private memory after restoration was **131 MiB**.
 
-**A matched comparison with Windows Notepad has not yet been performed.** An isolated Notepad trial reached eight windows and 800 tabs, but a graphics-runtime crash prevented completion; the sandbox and restart method differed from the NR run. Details and limitations are in [the comparison report](docs/windows-notepad-comparison.md). No claim is made that NR is faster, more scalable, or uses less CPU or memory than Notepad. A useful comparison should use the same Windows version, hardware, document contents, number of windows and tabs, and startup state; record app versions and configuration; repeat each run; and report startup and recovery times, responsiveness, CPU, memory, and whether all expected content was restored.
+The same workstation was used for an initial Windows Notepad comparison. Both apps completed three runs at 10 and 100 tabs, while larger Notepad recovery tests did not restore all expected windows within the test timeout. The measurements use different UI inspection mechanisms and are not general performance guarantees. Methodology, results and limitations are in [the comparison report](docs/windows-notepad-comparison.md).
 
 ## Current limitations
 
