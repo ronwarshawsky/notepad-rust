@@ -28,6 +28,7 @@ fn real_scintilla_maps_unicode_boundaries_and_rejects_partial_characters() {
             ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
         assert!(!hwnd.is_null(), "could not create Scintilla");
         initialize(hwnd).unwrap();
+        assert_eq!(SendMessageW(hwnd, 2631, 0, 0), 3); // DirectWrite DC avoids a full-window render target.
         assert_eq!(SendMessageW(hwnd, 2468, 0, 0), 0); // Preserve pasted line endings.
         assert_eq!(SendMessageW(hwnd, 2019, 0, 0), 1); // IME composition requires tentative undo.
         let font = rust_notepad::font::EditorFont { family: "Consolas".into(), size_tenths: 120, weight: 700, italic: true };

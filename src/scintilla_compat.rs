@@ -38,8 +38,10 @@ pub unsafe fn initialize(hwnd: HWND) -> Result<(), &'static str> {
             SendMessageW(hwnd, 2071, key as usize | (modifiers << 16), 0); // SCI_CLEARCMDKEY
         }
         for margin in 0..5 { SendMessageW(hwnd, 2242, margin, 0); } // SCI_SETMARGINWIDTHN
-        SendMessageW(hwnd, 2630, 1, 0); // SCI_SETTECHNOLOGY, DirectWrite
-        if SendMessageW(hwnd, 2631, 0, 0) != 1 { return Err("DirectWrite is unavailable for the editor."); }
+        // The DC-backed DirectWrite renderer avoids retaining a full-window
+        // render target for every editor while preserving DirectWrite shaping.
+        SendMessageW(hwnd, 2630, 3, 0); // SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC
+        if SendMessageW(hwnd, 2631, 0, 0) != 3 { return Err("DirectWrite is unavailable for the editor."); }
         SendMessageW(hwnd, 2709, 1, 0); // SCI_SETBIDIRECTIONAL, LTR base with RTL runs.
         if SendMessageW(hwnd, 2708, 0, 0) != 1 { return Err("Bidirectional text is unavailable for the editor."); }
         SendMessageW(hwnd, 2763, 1, 0); // SCI_SETSELECTIONLAYER, under text for bidirectional rendering.
