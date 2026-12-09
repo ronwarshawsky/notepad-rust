@@ -3618,6 +3618,7 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"), "this test moves the background desktop pointer");
     let suggestion = rust_notepad::spellcheck::suggestions("en-US", "senderx").unwrap().into_iter().next().unwrap();
+    for (input, suggestion) in [("senderx ", suggestion), ("manu alcommercial ", "manual commercial".to_owned())] {
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("spelling-tip.sqlite");
     {
@@ -3631,7 +3632,7 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     let edit = unsafe { GetDlgItem(windows[0], 201) };
     let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
     send(edit, EM_SETSEL, end as usize, end);
-    for ch in "senderx ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    for ch in input.chars() { send(edit, WM_CHAR, ch as usize, 0); }
     let deadline = Instant::now() + Duration::from_secs(30);
     while send(edit, 2507, 8, 5) == 0 {
         assert!(Instant::now() < deadline, "the test word was not underlined");
@@ -3662,9 +3663,10 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     };
     assert_eq!(read(), format!("🦀 {suggestion} "));
     assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
-    assert_eq!(read(), "🦀 senderx ");
+    assert_eq!(read(), format!("🦀 {input}"));
     assert_ne!(send(edit, 2507, 8, 5), 0, "undo should restore the misspelling underline");
     stop(&mut app, &windows);
+    }
 }
 
 #[test]
@@ -3681,6 +3683,9 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     let mut session_id = 0;
     unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
     assert_ne!(session_id, 1, "refusing to inject input on the user's desktop");
+    for (input, expected) in [("founda tion ", "foundation"), ("manu alcommercial ", "manual commercial")] {
+    let provider_choices = rust_notepad::spellcheck::suggestions("en-US", input.split_whitespace().next().unwrap()).unwrap();
+    assert!(!provider_choices.is_empty(), "the Windows provider must supply a normal suggestion");
     let dir = tempfile::tempdir().unwrap();
     let session = dir.path().join("spelling-context.sqlite");
     {
@@ -3694,7 +3699,7 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     let edit = unsafe { GetDlgItem(windows[0], 201) };
     let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
     send(edit, EM_SETSEL, end as usize, end);
-    for ch in "founda tion ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    for ch in input.chars() { send(edit, WM_CHAR, ch as usize, 0); }
     let deadline = Instant::now() + Duration::from_secs(30);
     while send(edit, 2507, 8, 7) == 0 {
         assert!(Instant::now() < deadline, "the test word was not underlined");
@@ -3724,11 +3729,11 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
         AccessibleObjectFromWindow(AutomationHwnd(popup), (-4i32) as u32, &IAccessible::IID, &mut raw).unwrap();
         let accessible = IAccessible::from_raw(raw);
         let count = accessible.accChildCount().unwrap();
-        let names: Vec<String> = (1..=count).filter_map(|index| accessible.get_accName(&VARIANT::from(index)).ok().map(|name| name.to_string())).collect();
-        assert!(names.iter().any(|name| name == "foundation"), "missing joined-word suggestion: {names:?}");
-        assert!(names.iter().any(|name| name == "found"), "missing Windows provider suggestion: {names:?}");
-        assert!(names.iter().any(|name| name.contains("Undo")), "the usual editing commands must remain available: {names:?}");
-        let index = names.iter().position(|name| name == "foundation").unwrap() as i32 + 1;
+        let names: Vec<(i32, String)> = (1..=count).filter_map(|index| accessible.get_accName(&VARIANT::from(index)).ok().map(|name| (index, name.to_string()))).collect();
+        assert!(names.iter().any(|(_, name)| name == expected), "missing contextual suggestion: {names:?}");
+        assert!(names.iter().any(|(_, name)| provider_choices.contains(name)), "missing Windows provider suggestion: {names:?}");
+        assert!(names.iter().any(|(_, name)| name.contains("Undo")), "the usual editing commands must remain available: {names:?}");
+        let index = names.iter().find(|(_, name)| name == expected).unwrap().0;
         accessible.accDoDefaultAction(&VARIANT::from(index)).unwrap();
         drop(accessible);
         CoUninitialize();
@@ -3739,14 +3744,15 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
         let count = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
         String::from_utf16(&text[..count]).unwrap()
     };
-    while read() != "🦀 --foundation " {
+    while read() != format!("🦀 --{expected} ") {
         assert!(Instant::now() < deadline, "the selected correction was not applied: {:?}", read());
         thread::sleep(Duration::from_millis(25));
     }
     assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
-    assert_eq!(read(), "🦀 --founda tion ");
+    assert_eq!(read(), format!("🦀 --{input}"));
     assert_ne!(send(edit, 2507, 8, 7), 0, "undo should restore the original spelling marker");
     stop(&mut app, &windows);
+    }
 }
 
 #[test]

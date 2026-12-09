@@ -61,18 +61,50 @@ unsafe fn word_at(state: *mut WindowData, position: isize) -> Option<Word> {
 }
 
 fn candidates(word: &Word) -> Result<Vec<Candidate>, String> {
-    let mut results = Vec::new();
-    let mut join = |start: usize, left: &str, right: &str| {
+    let mut variants = Vec::new();
+    let mut explore_pair = |start: usize, left: &str, right: &str| {
         if left.chars().count() < 2 || right.chars().count() < 2
             || !left.chars().all(char::is_alphabetic) || !right.chars().all(char::is_alphabetic) { return; }
-        let replacement = format!("{left}{right}");
-        if replacement.chars().count() > 128 || left.len() + right.len() + 1 > 256 { return; }
-        if spellcheck::check(&word.language, &replacement).is_ok_and(|issues| issues.is_empty()) {
-            results.push(Candidate { start, source: format!("{left} {right}"), replacement });
+        let joined = format!("{left}{right}");
+        if joined.chars().count() > 128 || left.len() + right.len() + 1 > 256 { return; }
+        let source = format!("{left} {right}");
+        variants.push(Candidate { start, source: source.clone(), replacement: joined.clone() });
+        let offsets: Vec<usize> = joined.char_indices().map(|(offset, _)| offset).chain(std::iter::once(joined.len())).collect();
+        let boundary = left.chars().count();
+        for distance in 1..=3 {
+            for position in [boundary.checked_add(distance), boundary.checked_sub(distance)].into_iter().flatten() {
+                if position < 2 || position + 2 >= offsets.len() { continue; }
+                let offset = offsets[position];
+                variants.push(Candidate { start, source: source.clone(), replacement: format!("{} {}", &joined[..offset], &joined[offset..]) });
+            }
         }
     };
-    if let Some((start, before)) = &word.before { join(*start, before, &word.text); }
-    if let Some(after) = &word.after { join(word.start, &word.text, after); }
+    if let Some((start, before)) = &word.before { explore_pair(*start, before, &word.text); }
+    if let Some(after) = &word.after { explore_pair(word.start, &word.text, after); }
+    // Check all bounded variants together off the UI thread, using the Windows
+    // provider to reject candidates containing unrecognized words.
+    let mut batch = String::new();
+    let mut ranges = Vec::with_capacity(variants.len());
+    let mut offset = 0u32;
+    for variant in &variants {
+        let start = offset;
+        offset += variant.replacement.encode_utf16().count() as u32;
+        ranges.push((start, offset));
+        batch.push_str(&variant.replacement);
+        batch.push('\n');
+        offset += 1;
+    }
+    let mut results = Vec::new();
+    if !variants.is_empty() {
+        if let Ok(issues) = spellcheck::check(&word.language, &batch) {
+            for (candidate, (start, end)) in variants.into_iter().zip(ranges) {
+                if !issues.iter().any(|issue| issue.start < end && issue.start.saturating_add(issue.length) > start)
+                    && !results.iter().any(|existing: &Candidate| existing.replacement == candidate.replacement) {
+                    results.push(candidate);
+                }
+            }
+        }
+    }
     let ordinary = match spellcheck::suggestions(&word.language, &word.text) {
         Ok(suggestions) => suggestions,
         Err(_) if !results.is_empty() => Vec::new(),
@@ -330,5 +362,17 @@ mod tests {
         let word = Word { tab: "test".into(), start: 0, marked: 0, text: "quuxz".into(), language: "en-US".into(),
             before: None, after: Some("tion".into()) };
         assert!(!candidates(&word).unwrap().iter().any(|choice| choice.replacement == "quuxztion"));
+    }
+
+    #[test]
+    #[ntest::timeout(30000)]
+    fn misplaced_space_suggests_two_recognized_words_from_either_fragment() {
+        let left = Word { tab: "test".into(), start: 0, marked: 0, text: "manu".into(), language: "en-US".into(),
+            before: None, after: Some("alcommercial".into()) };
+        assert!(candidates(&left).unwrap().iter().any(|choice| choice.source == "manu alcommercial" && choice.replacement == "manual commercial"));
+        let right = Word { tab: "test".into(), start: 5, marked: 5, text: "alcommercial".into(), language: "en-US".into(),
+            before: Some((0, "manu".into())), after: None };
+        assert!(candidates(&right).unwrap().iter().any(|choice| choice.source == "manu alcommercial" && choice.replacement == "manual commercial"));
+        assert!(!candidates(&left).unwrap().iter().any(|choice| choice.replacement == "manua lcommercial"));
     }
 }
