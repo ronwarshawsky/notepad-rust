@@ -6,8 +6,10 @@ mod markdown_ui;
 mod menu_icons;
 mod format_menu;
 mod spelling_ui;
+mod taskbar;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
+    scintilla_compat,
     import, legacy, session, session_backup, session_lock, session_recovery, temporary_recovery,
     startup::{self, StartupState},
     theme::Theme,
@@ -36,7 +38,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTERIMAGE, Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId}},
     UI::{
         Controls::{Dialogs::*, *},
-        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, GetCapture, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT},
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, GetCapture, GetFocus, GetKeyState, SetFocus, SetCapture, ReleaseCapture, VK_ADD, VK_CONTROL, VK_SHIFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, Shell_NotifyIconGetRect, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE},
         WindowsAndMessaging::*,
     },
@@ -47,6 +49,7 @@ const APP_THEME_CHANGED: u32 = WM_APP + 2;
 const APP_STATUS_CHANGED: u32 = WM_APP + 3;
 const APP_REFRESH_STATUS: u32 = WM_APP + 4;
 const APP_SEARCH_REFRESH: u32 = WM_APP + 30;
+const APP_TASKBAR_SYNC: u32 = WM_APP + 31;
 const APP_FONT_CHANGED: u32 = WM_APP + 5;
 const APP_HISTORY_ERROR: u32 = WM_APP + 6;
 const APP_MARKDOWN_CHANGED: u32 = WM_APP + 7;
@@ -56,9 +59,10 @@ const APP_RESIDENT_CLOSE: u32 = WM_APP + 82;
 const APP_RESIDENT_EXIT: u32 = WM_APP + 83;
 const APP_RESIDENT_EXECUTE: u32 = WM_APP + 84;
 const APP_RESIDENT_ICON_LOST: u32 = WM_APP + 85;
+const APP_RESIDENT_NEW_WINDOW: u32 = WM_APP + 86;
 const RESIDENT_DEFER_TIMER: usize = 0x4e53;
+const RESIDENT_RESTORE_TIMER: usize = 0x4e54;
 // Richedit.h / Commctrl.h edit-control zoom messages.
-const EM_GETZOOM: u32 = WM_USER + 224;
 const EM_SETZOOM: u32 = WM_USER + 225;
 const CMD_NEW_TAB: usize = 101;
 const CMD_NEW_WINDOW: usize = 102;
@@ -125,6 +129,9 @@ const SEARCH_COUNT_ID: usize = 303;
 const SEARCH_LABEL_ID: usize = 304;
 const SEARCH_PIN_ID: usize = 305;
 const SEARCH_CLOSE_TAB_ID: usize = 306;
+const SEARCH_CONTENT_ID: usize = 307;
+const SEARCH_CONTENT_TIMER: usize = 0x4e55;
+const SEARCH_PREVIEW_TIMER: usize = 0x4e56;
 const GOTO_EDIT_ID: usize = 401;
 const TAB_DRAG_SCROLL_TIMER: usize = 0x4e52;
 thread_local! {
@@ -134,11 +141,18 @@ thread_local! {
     static TRAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static RESIDENT_PREFERENCE: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_RESIDENT_ACTIONS: RefCell<VecDeque<u32>> = const { RefCell::new(VecDeque::new()) };
+    static RESIDENT_EDITOR: RefCell<Option<SharedEditor>> = const { RefCell::new(None) };
+    static RESIDENT_RESTORE: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
     static MENU_COLOR_WARNING: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR_SYNC_PENDING: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR_WARNING_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static SEARCH_SIZE_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+static TASKBAR_BUTTON_CREATED: OnceLock<u32> = OnceLock::new();
 
 type SharedEditor = Rc<RefCell<Editor>>;
+unsafe extern "C" { fn Scintilla_RegisterClasses(instance: *mut std::ffi::c_void) -> i32; }
 struct WindowData {
     editor: SharedEditor,
     id: String,
@@ -149,11 +163,16 @@ struct WindowData {
     format_tip_text: Vec<u16>,
     format_hover: Cell<Option<usize>>,
     format_visible: Cell<usize>,
+    format_gap: Cell<i32>,
+    format_padding: Cell<i32>,
+    format_lead: Cell<usize>,
     format_view_menu: HMENU,
     format_menu_active: Cell<bool>,
     format_layout_busy: Cell<bool>,
+    format_ignore_release: Cell<bool>,
     status: HWND,
     font: HFONT,
+    zoom_percent: Cell<u32>,
     status_font: HFONT,
     theme: Theme,
     brushes: [HBRUSH; 5],
@@ -181,6 +200,7 @@ struct WindowData {
     unicode_batch: Cell<bool>,
     edit_operation_depth: Cell<u32>,
     ime_composing: Cell<bool>,
+    return_key_down: Cell<bool>,
 }
 
 struct TabDrag { tab_id: String, x: i32, y: i32, dragging: bool, scroll: i32 }
@@ -218,6 +238,8 @@ struct SearchRow {
     path: String,
     path_sort: String,
     window_number: usize,
+    tab_index: usize,
+    size_bytes: usize,
     search_text: String,
 }
 
@@ -230,6 +252,7 @@ struct SearchData {
     open: HWND,
     close: HWND,
     pin: HWND,
+    content: HWND,
     close_tab: HWND,
     settings: rust_notepad::workspace::AllTabsSettings,
     list_width: i32,
@@ -242,6 +265,8 @@ struct SearchData {
     sort_column: usize,
     ascending: bool,
     has_snapshot: bool,
+    search_pending: bool,
+    pending_preview: Option<(String, String, std::time::Instant)>,
     incomplete: bool,
     initialized: bool,
 }
@@ -302,6 +327,29 @@ impl Drop for SuspendedSearchPins {
 
 unsafe fn refresh_all_tab_searches() {
     for hwnd in unsafe { search_windows() } { unsafe { PostMessageW(hwnd, APP_SEARCH_REFRESH, 0, 0); } }
+}
+
+fn format_tab_size(bytes: usize) -> String {
+    if bytes < 1_000 { format!("{bytes} B") }
+    else if bytes < 1_000_000 { format!("{:.1} KB", bytes as f64 / 1_000.0) }
+    else if bytes < 1_000_000_000 { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
+    else { format!("{:.1} GB", bytes as f64 / 1_000_000_000.0) }
+}
+
+unsafe fn update_search_tab_size(window_id: &str, tab_id: &str, size_bytes: usize) {
+    for hwnd in SEARCH_SIZE_WINDOWS.with(|windows| windows.borrow().clone()) {
+        unsafe {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SearchData;
+            if state.is_null() || !(*state).has_snapshot { continue; }
+            let row = (&mut (*state).rows).iter_mut().find(|row| row.window_id == window_id && row.tab_id == tab_id);
+            if let Some(row) = row {
+                if row.size_bytes == size_bytes { continue; }
+                row.size_bytes = size_bytes;
+                if (*state).sort_column == 3 { refresh_search(state, false); }
+                InvalidateRect((*state).list, ptr::null(), 0);
+            }
+        }
+    }
 }
 
 unsafe fn preserve_pinned_searches(owner: HWND) {
@@ -376,6 +424,11 @@ unsafe fn apply_theme(hwnd: HWND, state: *mut WindowData, theme: Theme) -> bool 
         for old in (*state).brushes { if !old.is_null() { DeleteObject(old); } }
         (*state).brushes = brushes;
         (*state).theme = theme;
+        if !(*state).edit.is_null() {
+            let font = (*state).editor.borrow().font().clone();
+            let colors = palette(theme);
+            if scintilla_compat::apply_style((*state).edit, &font, colors.text, colors.colors[0], (*state).zoom_percent.get()).is_err() { return false; }
+        }
         set_caption_theme(hwnd, theme);
         InvalidateRect(hwnd, ptr::null(), 1);
         if !(*state).edit.is_null() { InvalidateRect((*state).edit, ptr::null(), 1); }
@@ -457,6 +510,7 @@ unsafe fn capture_edit_change(hwnd: HWND, state: *mut WindowData) -> bool {
         record_history(hwnd, state, &before, &after, (*state).history_selection.get(), edit_selection((*state).edit));
         drop(before);
         *(*state).history_text.borrow_mut() = after;
+        windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x800e, (*state).edit, -4, 0); // EVENT_OBJECT_VALUECHANGE
         true
     }
 }
@@ -496,8 +550,11 @@ unsafe fn history_action(hwnd: HWND, state: *mut WindowData, redo: bool) -> Resu
         *(*state).history_text.borrow_mut() = plan.text;
         SendMessageW((*state).edit, EM_SETSEL, plan.selection.0 as usize, plan.selection.1 as isize);
         SendMessageW((*state).edit, EM_SCROLLCARET, 0, 0);
-        (*state).history_selection.set(edit_selection((*state).edit));
+        let applied_selection = edit_selection((*state).edit);
+        (*state).history_selection.set(applied_selection);
         (*state).history_replaying.set(false);
+        windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x800e, (*state).edit, -4, 0);
+        if applied_selection != original_selection { windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x8014, (*state).edit, -4, 0); }
         HISTORIES.with(|histories| histories.borrow_mut().get_mut(&tab_id).ok_or("Undo history disappeared")?.commit(redo)).map_err(str::to_owned)?;
         if !persist_edit(hwnd, state) { return Err("The edit could not be saved in the NR session.".into()); }
         let clean = (*state).editor.borrow_mut().mark_clean_if_matches_saved(&(*state).id, &tab_id).map_err(|error| error.to_string())?;
@@ -532,6 +589,11 @@ unsafe fn apply_editor_font(hwnd: HWND, state: *mut WindowData, font: &EditorFon
         let logical = logical_font(hwnd, font)?;
         let new_font = CreateFontIndirectW(&logical);
         if new_font.is_null() { return Err("Could not create the editor font.".into()); }
+        let colors = palette((*state).theme);
+        if let Err(error) = scintilla_compat::apply_style((*state).edit, font, colors.text, colors.colors[0], (*state).zoom_percent.get()) {
+            DeleteObject(new_font);
+            return Err(error.into());
+        }
         let old = (*state).font;
         (*state).font = new_font;
         SendMessageW((*state).edit, WM_SETFONT, new_font as usize, 1);
@@ -569,14 +631,37 @@ unsafe fn choose_editor_font(hwnd: HWND, state: *mut WindowData) -> Result<(), S
 unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, reference: usize) -> LRESULT {
     unsafe {
         let state = reference as *mut WindowData;
+        let mut direct_return = false;
         if !state.is_null() {
             if message == WM_IME_STARTCOMPOSITION { (*state).ime_composing.set(true); }
-            else if message == WM_IME_ENDCOMPOSITION { (*state).ime_composing.set(false); }
+            if message == WM_KEYDOWN && wparam == 0x0d { (*state).return_key_down.set(true); }
+            if message == WM_CHAR {
+                let from_keydown = (*state).return_key_down.replace(false);
+                direct_return = wparam == 0x0d && !from_keydown;
+            }
         }
         if message == WM_NCDESTROY {
             if !state.is_null() { (*state).ime_composing.set(false); }
             RemoveWindowSubclass(hwnd, Some(edit_subclass), id);
             return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+        if !state.is_null() && message == EM_SETZOOM {
+            let percent = if wparam == 0 && lparam == 0 { 100 } else {
+                if lparam <= 0 { return 0; }
+                let Some(value) = (wparam as u64).checked_mul(100).map(|value| value / lparam as u64) else { return 0; };
+                if !(10..=500).contains(&value) { return 0; }
+                value as u32
+            };
+            let font = (*state).editor.borrow().font().clone();
+            let colors = palette((*state).theme);
+            if scintilla_compat::apply_style(hwnd, &font, colors.text, colors.colors[0], percent).is_err() { return 0; }
+            (*state).zoom_percent.set(percent);
+            return 1;
+        }
+        if !state.is_null() && message == WM_MOUSEWHEEL && wparam & 8 != 0 {
+            let delta = ((wparam >> 16) as u16) as i16;
+            if delta != 0 { SendMessageW(GetParent(hwnd), WM_COMMAND, if delta > 0 { CMD_ZOOM_IN } else { CMD_ZOOM_OUT }, 0); }
+            return 0;
         }
         if !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() {
             if message == WM_CONTEXTMENU {
@@ -587,7 +672,8 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 let available = active_tab_id(state).is_some_and(|id| HISTORIES.with(|histories| histories.borrow().get(&id).is_some_and(History::can_undo)));
                 return isize::from(available);
             }
-            let action = if message == EM_UNDO || message == WM_UNDO || (message == WM_CHAR && wparam == 26) { Some(false) }
+            let action = if message == EM_UNDO || message == WM_UNDO || (message == WM_CHAR && wparam == 26)
+                || (message == WM_SYSKEYDOWN && wparam == 0x08 && (lparam & (1 << 29)) != 0) { Some(false) }
                 else if message == WM_CHAR && wparam == 25 { Some(true) } else { None };
             if let Some(redo) = action {
                 let parent = GetParent(hwnd);
@@ -617,11 +703,13 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                     match read_edit(hwnd) {
                         Ok(after) => {
                             let before = (*state).history_text.borrow();
+                            let changed = *before != after;
                             let after_selection = edit_selection(hwnd);
                             record_history(GetParent(hwnd), state, &before, &after, before_selection, after_selection);
                             drop(before);
                             *(*state).history_text.borrow_mut() = after;
                             (*state).history_selection.set(after_selection);
+                            if changed { windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x800e, hwnd, -4, 0); }
                             PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
                             PostMessageW(GetParent(hwnd), APP_REFRESH_STATUS, 0, 0);
                         }
@@ -640,19 +728,35 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
         }
         let generation = if state.is_null() { 0 } else { (*state).history_generation.get() };
         let operation = !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get()
-            && (matches!(message, WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | EM_REPLACESEL | WM_IME_COMPOSITION)
-                || (message == WM_KEYDOWN && matches!(wparam, 0x08 | 0x2e)));
+            && (matches!(message, WM_CHAR | WM_SETTEXT | WM_PASTE | WM_CUT | WM_CLEAR | EM_REPLACESEL | WM_IME_COMPOSITION)
+                || (message == WM_KEYDOWN && (matches!(wparam, 0x08 | 0x0d | 0x2e)
+                    || (matches!(wparam, 0x56 | 0x58) && GetKeyState(VK_CONTROL as i32) < 0)
+                    || (wparam == 0x2d && GetKeyState(VK_SHIFT as i32) < 0))));
         if operation { (*state).edit_operation_depth.set((*state).edit_operation_depth.get() + 1); }
-        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        let result = if direct_return {
+            SendMessageW(hwnd, 2329, 0, 0); // SCI_NEWLINE uses the document's EOL mode.
+            0
+        } else {
+            scintilla_compat::handle_message(hwnd, message, wparam, lparam)
+                .unwrap_or_else(|| DefSubclassProc(hwnd, message, wparam, lparam))
+        };
         if message == WM_KILLFOCUS && !state.is_null() && !(*state).loading.get() {
             PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
         }
         if operation {
             let remaining = (*state).edit_operation_depth.get() - 1;
             (*state).edit_operation_depth.set(remaining);
-            if remaining == 0 && capture_edit_change(GetParent(hwnd), state) {
+            if remaining == 0 && !(*state).ime_composing.get() && capture_edit_change(GetParent(hwnd), state) {
                 PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
             }
+            if remaining == 0 && !(*state).ime_composing.get() { SendMessageW(hwnd, 2175, 0, 0); } // SCI_EMPTYUNDOBUFFER
+        }
+        if !state.is_null() && message == WM_IME_ENDCOMPOSITION {
+            (*state).ime_composing.set(false);
+            if !(*state).loading.get() && capture_edit_change(GetParent(hwnd), state) {
+                PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
+            }
+            SendMessageW(hwnd, 2175, 0, 0);
         }
         let update = matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL |
             WM_RBUTTONUP | WM_SETFOCUS | WM_SETTEXT | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO | EM_SETSEL)
@@ -662,8 +766,11 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 (*state).status_pending.set(false);
             }
         }
-        if update && !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() {
+        if update && !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() && !(*state).ime_composing.get() {
             let selection = edit_selection(hwnd);
+            if !operation && selection != (*state).history_selection.get() {
+                windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x8014, hwnd, -4, 0); // EVENT_OBJECT_TEXTSELECTIONCHANGED
+            }
             (*state).history_selection.set(selection);
             if (*state).history_generation.get() != generation {
                 if let Some(tab_id) = active_tab_id(state) {
@@ -1145,21 +1252,40 @@ unsafe fn tray_available(host: HWND) -> bool {
     }
 }
 
+unsafe fn queue_taskbar_sync() {
+    let host = RESIDENT_HOST.with(Cell::get);
+    if host.is_null() || TASKBAR_SYNC_PENDING.with(|pending| pending.replace(true)) { return; }
+    if unsafe { PostMessageW(host, APP_TASKBAR_SYNC, 0, 0) } == 0 {
+        TASKBAR_SYNC_PENDING.with(|pending| pending.set(false));
+    }
+}
+
 unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if TASKBAR_CREATED.get().copied() == Some(message) && RESIDENT_PREFERENCE.with(Cell::get) {
-            let added = tray_icon(hwnd, true);
-            TRAY_ACTIVE.with(|active| active.set(added));
-            if !added {
-                PostMessageW(hwnd, APP_RESIDENT_EXECUTE, APP_RESIDENT_ICON_LOST as usize, 0);
+        if TASKBAR_CREATED.get().copied() == Some(message) {
+            taskbar::shell_restarted();
+            TASKBAR_WARNING_SHOWN.with(|shown| shown.set(false));
+            if RESIDENT_PREFERENCE.with(Cell::get) {
+                let added = tray_icon(hwnd, true);
+                TRAY_ACTIVE.with(|active| active.set(added));
+                if !added {
+                    PostMessageW(hwnd, APP_RESIDENT_EXECUTE, APP_RESIDENT_ICON_LOST as usize, 0);
+                }
             }
             return 0;
         }
         match message {
-            APP_RESIDENT_OPEN | APP_RESIDENT_CLOSE | APP_RESIDENT_EXIT => {
+            APP_TASKBAR_SYNC => {
+                TASKBAR_SYNC_PENDING.with(|pending| pending.set(false));
+                if let Err(error) = taskbar::reconcile() {
+                    if !TASKBAR_WARNING_SHOWN.with(|shown| shown.replace(true)) { alert(hwnd, &error); }
+                }
+                return 0;
+            }
+            APP_RESIDENT_OPEN | APP_RESIDENT_CLOSE | APP_RESIDENT_EXIT | APP_RESIDENT_NEW_WINDOW => {
                 let mut windows = ThreadWindowList::default();
                 EnumThreadWindows(GetCurrentThreadId(), Some(collect_thread_windows), &mut windows as *mut _ as LPARAM);
-                if !windows.modal.is_null() {
+                if !windows.modal.is_null() && matches!(message, APP_RESIDENT_CLOSE | APP_RESIDENT_EXIT) {
                     SetForegroundWindow(windows.modal);
                     return 2;
                 }
@@ -1168,6 +1294,39 @@ unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM
             // Modal Windows message loops dispatch window messages themselves.
             // Keep the action until the outer NR loop can process it.
             APP_RESIDENT_EXECUTE => {
+                if matches!(wparam as u32, APP_RESIDENT_OPEN | APP_RESIDENT_NEW_WINDOW) {
+                    let editor = RESIDENT_EDITOR.with(|slot| slot.borrow().clone());
+                    if let Some(editor) = editor {
+                        let available = editor.try_borrow_mut().is_ok();
+                        if available {
+                            if wparam as u32 == APP_RESIDENT_NEW_WINDOW {
+                                let result = editor.borrow_mut().new_window().map(|window| window.id.clone());
+                                match result {
+                                    Ok(id) => if let Err(error) = create_window(editor, id) { alert(hwnd, &error); },
+                                    Err(error) => alert(hwnd, &error.to_string()),
+                                }
+                            } else {
+                                let empty = editor.borrow().windows().is_empty();
+                                if empty {
+                                    let result = editor.borrow_mut().new_window().map(|_| ());
+                                    if let Err(error) = result { alert(hwnd, &error.to_string()); return 0; }
+                                }
+                                let ids: Vec<_> = editor.borrow().windows().iter().map(|window| window.id.clone()).collect();
+                                let mut pending = VecDeque::new();
+                                for id in ids {
+                                    let window = editor_window(&id);
+                                    if window.is_null() { pending.push_back(id); }
+                                    else if IsIconic(window) != 0 || IsWindowVisible(window) == 0 { ShowWindow(window, SW_SHOWNOACTIVATE); }
+                                }
+                                RESIDENT_RESTORE.with(|queue| *queue.borrow_mut() = pending);
+                                if !RESIDENT_RESTORE.with(|queue| queue.borrow().is_empty()) && SetTimer(hwnd, RESIDENT_RESTORE_TIMER, 1, None) == 0 {
+                                    alert(hwnd, "NR could not schedule restoration of its remaining windows. Try opening all windows again.");
+                                }
+                            }
+                            return 0;
+                        }
+                    }
+                }
                 DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow_mut().push_back(wparam as u32));
                 SetTimer(hwnd, RESIDENT_DEFER_TIMER, 100, None);
                 return 0;
@@ -1182,6 +1341,22 @@ unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 if DEFERRED_RESIDENT_ACTIONS.with(|actions| actions.borrow().is_empty()) { KillTimer(hwnd, RESIDENT_DEFER_TIMER); }
                 return 0;
             }
+            WM_TIMER if wparam == RESIDENT_RESTORE_TIMER => {
+                let editor = RESIDENT_EDITOR.with(|slot| slot.borrow().clone());
+                if let Some(editor) = editor {
+                    if editor.try_borrow_mut().is_ok() {
+                        let next = RESIDENT_RESTORE.with(|queue| queue.borrow_mut().pop_front());
+                        if let Some(id) = next {
+                            let exists = editor.borrow().windows().iter().any(|window| window.id == id);
+                            if exists && editor_window(&id).is_null() {
+                                if let Err(error) = create_window_with_activation(editor, id, false) { alert(hwnd, &error); }
+                            }
+                        }
+                    }
+                }
+                if RESIDENT_RESTORE.with(|queue| queue.borrow().is_empty()) { KillTimer(hwnd, RESIDENT_RESTORE_TIMER); }
+                return 0;
+            }
             APP_TRAY => {
                 match lparam as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => { SendMessageW(hwnd, APP_RESIDENT_OPEN, 0, 0); }
@@ -1190,6 +1365,7 @@ unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM
                         if !menu.is_null() {
                             AppendMenuW(menu, MF_STRING, 1, wide("Open all windows").as_ptr());
                             AppendMenuW(menu, MF_STRING, 2, wide("Close all windows").as_ptr());
+                            AppendMenuW(menu, MF_STRING, 4, wide("Open new window").as_ptr());
                             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                             AppendMenuW(menu, MF_STRING, 3, wide("Exit NR").as_ptr());
                             if let Err(error) = menu_icons::apply_tray(menu) { alert(hwnd, error); }
@@ -1197,7 +1373,7 @@ unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM
                             if GetCursorPos(&mut point) != 0 {
                                 SetForegroundWindow(hwnd);
                                 let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, ptr::null());
-                                let request = match command { 1 => APP_RESIDENT_OPEN, 2 => APP_RESIDENT_CLOSE, 3 => APP_RESIDENT_EXIT, _ => 0 };
+                                let request = match command { 1 => APP_RESIDENT_OPEN, 2 => APP_RESIDENT_CLOSE, 3 => APP_RESIDENT_EXIT, 4 => APP_RESIDENT_NEW_WINDOW, _ => 0 };
                                 if request != 0 { SendMessageW(hwnd, request, 0, 0); }
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                             }
@@ -1218,6 +1394,9 @@ unsafe extern "system" fn resident_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 return 1;
             }
             WM_DESTROY => {
+                KillTimer(hwnd, RESIDENT_RESTORE_TIMER);
+                RESIDENT_RESTORE.with(|queue| queue.borrow_mut().clear());
+                RESIDENT_EDITOR.with(|editor| *editor.borrow_mut() = None);
                 if TRAY_ACTIVE.with(Cell::get) { tray_icon(hwnd, false); TRAY_ACTIVE.with(|active| active.set(false)); }
                 RESIDENT_HOST.with(|host| host.set(ptr::null_mut()));
                 return 0;
@@ -1423,6 +1602,13 @@ unsafe fn open_session(database: &std::path::Path) -> Result<Editor, String> {
 }
 
 unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), String> {
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
+    }
+    unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }
+        .ok().map_err(|error| format!("Could not initialize Windows accessibility: {error}"))?;
+    let _apartment = ComApartment;
     let parent = database
         .parent()
         .ok_or("Session path has no parent directory")?;
@@ -1443,6 +1629,7 @@ unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), S
             return Err("Could not initialize tab controls.".into());
         }
         let instance = GetModuleHandleW(ptr::null());
+        if Scintilla_RegisterClasses(instance) == 0 { return Err("Could not initialize the text editor.".into()); }
         let app_icon = LoadIconW(instance, 1usize as _);
         if app_icon.is_null() { return Err("Could not load the NR application icon.".into()); }
         let class = wide("RustNotepadWindow");
@@ -1466,10 +1653,14 @@ unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), S
         let taskbar_message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         if taskbar_message == 0 { return Err("Could not register the Windows taskbar notification.".into()); }
         let _ = TASKBAR_CREATED.set(taskbar_message);
+        let taskbar_button_message = RegisterWindowMessageW(wide("TaskbarButtonCreated").as_ptr());
+        if taskbar_button_message == 0 { return Err("Could not register the taskbar button notification.".into()); }
+        let _ = TASKBAR_BUTTON_CREATED.set(taskbar_button_message);
         let host = CreateWindowExW(0, resident_class.as_ptr(), wide(identity).as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0,
             ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
         if host.is_null() { return Err("Could not create the NR resident host.".into()); }
         RESIDENT_HOST.with(|value| value.set(host));
+        RESIDENT_EDITOR.with(|value| *value.borrow_mut() = Some(editor.clone()));
         let report_class = wide("RustNotepadImportReport");
         let mut report_wc: WNDCLASSW = std::mem::zeroed();
         report_wc.lpfnWndProc = Some(report_proc);
@@ -1630,6 +1821,14 @@ unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), S
             if status < 0 {
                 return Err("Windows message loop failed.".into());
             }
+            if message.hwnd == host && message.message == APP_RESIDENT_EXECUTE && message.wParam as u32 == APP_RESIDENT_NEW_WINDOW {
+                let result = editor.borrow_mut().new_window().map(|window| window.id.clone());
+                match result {
+                    Ok(id) => if let Err(error) = create_window(editor.clone(), id) { alert(ptr::null_mut(), &error); },
+                    Err(error) => alert(ptr::null_mut(), &error.to_string()),
+                }
+                continue;
+            }
             if message.hwnd == host && message.message == APP_RESIDENT_EXECUTE && matches!(message.wParam as u32, APP_RESIDENT_OPEN | APP_RESIDENT_ICON_LOST) {
                 let icon_lost = message.wParam as u32 == APP_RESIDENT_ICON_LOST;
                 if icon_lost && TRAY_ACTIVE.with(Cell::get) && tray_available(host) { continue; }
@@ -1673,6 +1872,8 @@ unsafe fn run_locked(database: &std::path::Path, identity: &str) -> Result<(), S
                     alert(ptr::null_mut(), "Finish or close the open NR dialog before closing all windows or exiting.");
                     continue;
                 }
+                KillTimer(host, RESIDENT_RESTORE_TIMER);
+                RESIDENT_RESTORE.with(|queue| queue.borrow_mut().clear());
                 if restore_timer != 0 { KillTimer(ptr::null_mut(), restore_timer); restore_timer = 0; }
                 pending.clear();
                 for hwnd in windows.editors {
@@ -1804,11 +2005,16 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         format_tip_text: Vec::new(),
         format_hover: Cell::new(None),
         format_visible: Cell::new(7),
+        format_gap: Cell::new(-1),
+        format_padding: Cell::new(14),
+        format_lead: Cell::new(0),
         format_view_menu: ptr::null_mut(),
         format_menu_active: Cell::new(false),
         format_layout_busy: Cell::new(false),
+        format_ignore_release: Cell::new(false),
         status: ptr::null_mut(),
         font: ptr::null_mut(),
+        zoom_percent: Cell::new(100),
         status_font: ptr::null_mut(),
         theme,
         brushes: [ptr::null_mut(); 5],
@@ -1836,6 +2042,7 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         unicode_batch: Cell::new(false),
         edit_operation_depth: Cell::new(0),
         ime_composing: Cell::new(false),
+        return_key_down: Cell::new(false),
     });
     let raw = Box::into_raw(data);
     unsafe {
@@ -1857,6 +2064,7 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
             return Err("Could not create an NR window.".into());
         }
 
+        taskbar::register(hwnd, activate);
         ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
         if activate { SetFocus((*raw).edit); }
     }
@@ -2032,7 +2240,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         };
         (*state).edit = CreateWindowExW(
             WS_EX_CLIENTEDGE,
-            wide("EDIT").as_ptr(),
+            wide("Scintilla").as_ptr(),
             ptr::null(),
             WS_CHILD
                 | WS_VISIBLE
@@ -2057,6 +2265,8 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         {
             return false;
         }
+        if let Err(error) = scintilla_compat::initialize((*state).edit) { alert(hwnd, error); return false; }
+        SendMessageW((*state).edit, 2268, usize::from(word_wrap), 0); // SCI_SETWRAPMODE
         SendMessageW((*state).tab_list, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
         if !apply_theme(hwnd, state, (*state).theme) {
             alert(hwnd, "Could not create theme colors.");
@@ -2082,25 +2292,10 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
         let font = (*state).editor.borrow().font().clone();
         if let Err(error) = apply_editor_font(hwnd, state, &font) { alert(hwnd, &error); return false; }
         SendMessageW((*state).status, WM_SETFONT, (*state).status_font as usize, 1);
-        SendMessageW((*state).edit, EM_SETLIMITTEXT, 0, 0);
-        let end_of_line_styles = (ES_EX_ALLOWEOL_CR | ES_EX_ALLOWEOL_LF | ES_EX_ZOOMABLE) as usize;
-        SendMessageW(
-            (*state).edit,
-            EM_SETEXTENDEDSTYLE,
-            end_of_line_styles,
-            end_of_line_styles as isize,
-        );
-        if SendMessageW((*state).edit, EM_GETEXTENDEDSTYLE, 0, 0) as usize & end_of_line_styles
-            != end_of_line_styles
-        {
-            alert(hwnd, "The Windows editor does not support the line endings and zoom required by NR.");
-            return false;
-        }
-
+        layout(hwnd, state);
         render(hwnd, state);
 
         (*state).loading.set(false);
-        layout(hwnd, state);
         update_status(state);
         true
     }
@@ -2158,6 +2353,8 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
 
     unsafe {
         (*state).document_stats.set(document_stats(&text));
+        let previous_text = read_edit((*state).edit).ok();
+        let previous_selection = edit_selection((*state).edit);
         let was_loading = (*state).loading.replace(true);
         SendMessageW((*state).tabs, WM_SETREDRAW, 0, 0);
         SendMessageW((*state).tabs, TCM_DELETEALLITEMS, 0, 0);
@@ -2177,12 +2374,13 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
         SendMessageW((*state).tabs, TCM_SETCURSEL, active, 0);
         SendMessageW((*state).tabs, WM_SETREDRAW, 1, 0);
         InvalidateRect((*state).tabs, ptr::null(), 1);
-        SendMessageW(
-            (*state).edit,
-            EM_SETENDOFLINE,
-            EC_ENDOFLINE_DETECTFROMCONTENT as usize,
-            0,
-        );
+        let line_mode = match text.bytes().position(|byte| byte == b'\r' || byte == b'\n') {
+            Some(pos) if text.as_bytes()[pos] == b'\r' && text.as_bytes().get(pos + 1) == Some(&b'\n') => 0,
+            Some(pos) if text.as_bytes()[pos] == b'\r' => 1,
+            Some(_) => 2,
+            None => 0,
+        };
+        SendMessageW((*state).edit, 2031, line_mode, 0); // SCI_SETEOLMODE
         let success = SetWindowTextW((*state).edit, wide(&text).as_ptr()) != 0;
         let exact = success && read_edit((*state).edit).as_deref() == Ok(text.as_str());
         if exact {
@@ -2199,6 +2397,12 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
         SendMessageW((*state).edit, EM_SETREADONLY, (!exact) as usize, 0);
         SetWindowTextW(hwnd, wide(&format!("{} - NR", titles[active])).as_ptr());
         (*state).loading.set(was_loading);
+        if exact && previous_text.as_deref() != Some(text.as_str()) {
+            windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x800e, (*state).edit, -4, 0);
+        }
+        if exact && previous_selection != edit_selection((*state).edit) {
+            windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x8014, (*state).edit, -4, 0);
+        }
         if !(*state).markdown_preview.is_null() { PostMessageW((*state).markdown_preview, APP_MARKDOWN_CHANGED, 0, 0); }
     }
 }
@@ -2239,11 +2443,7 @@ unsafe fn update_status(state: *mut WindowData) {
         let caret = if line >= 0 && first >= 0 && first <= start as isize {
             format!("Ln {}, Col {}", line + 1, column.unwrap_or(start as usize - first as usize + 1))
         } else { "Ln —, Col —".into() };
-        let mut numerator = 0u32;
-        let mut denominator = 0u32;
-        let zoom = if SendMessageW((*state).edit, EM_GETZOOM, &mut numerator as *mut _ as usize, &mut denominator as *mut _ as isize) != 0 && denominator != 0 {
-            format!("{}%", u64::from(numerator) * 100 / u64::from(denominator))
-        } else { "—%".into() };
+        let zoom = format!("{}%", (*state).zoom_percent.get());
         let stats = (*state).document_stats.get();
         let characters = match selected { Some(count) if count > 0 => format!("{} chars ({} selected)", stats.characters, count), _ => format!("{} chars", stats.characters) };
         let text = format!("{}    |    {}    |    {}    |    {}    |    {}    ", caret, characters, stats.endings, encoding, zoom);
@@ -2287,6 +2487,7 @@ fn unicode_column(text: &str, line_start: usize, caret: usize) -> Option<usize> 
 
 unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
     unsafe {
+        if (*state).ime_composing.get() { return false; }
         if !(*state).display_safe.get() {
             return true;
         }
@@ -2316,6 +2517,7 @@ unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
             &mut end as *mut _ as isize,
         );
         let updated_stats = (!unchanged).then(|| document_stats(&text));
+        let size_bytes = text.len();
         let result = if unchanged {
             (*state)
                 .editor
@@ -2338,12 +2540,13 @@ unsafe fn persist_edit(hwnd: HWND, state: *mut WindowData) -> bool {
             if let Some(stats) = updated_stats { (*state).document_stats.set(stats); }
             refresh_active_title(hwnd, state);
             update_status(state);
+            update_search_tab_size(&(*state).id, &tab_id, size_bytes);
         }
         true
     }
 }
 
-unsafe fn activate_tab(hwnd: HWND, state: *mut WindowData, tab_id: &str) -> bool {
+unsafe fn select_window_tab(hwnd: HWND, state: *mut WindowData, tab_id: &str) -> bool {
     unsafe {
         if !persist_edit(hwnd, state) { return false; }
         let already_active = {
@@ -2357,6 +2560,13 @@ unsafe fn activate_tab(hwnd: HWND, state: *mut WindowData, tab_id: &str) -> bool
             return false;
         }
         if !already_active { render(hwnd, state); }
+        true
+    }
+}
+
+unsafe fn activate_tab(hwnd: HWND, state: *mut WindowData, tab_id: &str) -> bool {
+    unsafe {
+        if !select_window_tab(hwnd, state, tab_id) { return false; }
         SetFocus((*state).edit);
         true
     }
@@ -2400,11 +2610,6 @@ unsafe fn show_window_tabs(hwnd: HWND, state: *mut WindowData) {
     }
 }
 
-struct PendingEdit(HWND);
-impl Drop for PendingEdit {
-    fn drop(&mut self) { unsafe { if !self.0.is_null() { DestroyWindow(self.0); } } }
-}
-
 unsafe fn edit_selection(edit: HWND) -> (u32, u32) {
     unsafe {
         let mut start = 0u32;
@@ -2414,71 +2619,31 @@ unsafe fn edit_selection(edit: HWND) -> (u32, u32) {
     }
 }
 
-unsafe fn restore_view(edit: HWND, selection: (u32, u32), first_character: isize) {
-    unsafe {
-        SendMessageW(edit, EM_SETSEL, selection.0 as usize, selection.1 as isize);
-        if first_character >= 0 {
-            let target = SendMessageW(edit, EM_LINEFROMCHAR, first_character as usize, 0);
-            let current = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-            if target >= 0 && current >= 0 { SendMessageW(edit, EM_LINESCROLL, 0, target - current); }
-        }
-    }
-}
-
 unsafe fn set_word_wrap(hwnd: HWND, state: *mut WindowData, enabled: bool) -> Result<(), String> {
     unsafe {
         if !(*state).display_safe.get() { return Err("This tab cannot be displayed safely enough to change wrapping.".into()); }
-        let old = (*state).edit;
-        let current = read_edit(old).map_err(str::to_owned)?;
-        let selection = edit_selection(old);
-        let first_line = SendMessageW(old, EM_GETFIRSTVISIBLELINE, 0, 0);
-        let first_character = if first_line >= 0 { SendMessageW(old, EM_LINEINDEX, first_line as usize, 0) } else { -1 };
-        let mut zoom_numerator = 0u32;
-        let mut zoom_denominator = 0u32;
-        if SendMessageW(old, EM_GETZOOM, &mut zoom_numerator as *mut _ as usize, &mut zoom_denominator as *mut _ as isize) == 0 || zoom_denominator == 0 {
-            return Err("Could not preserve the current zoom level.".into());
+        let edit = (*state).edit;
+        let selection = edit_selection(edit);
+        let anchor = SendMessageW(edit, 2023, 4, 2); // SCI_POSITIONFROMPOINTCLOSE
+        let previous = SendMessageW(edit, 2269, 0, 0); // SCI_GETWRAPMODE
+        SendMessageW(edit, 2268, usize::from(enabled), 0); // SCI_SETWRAPMODE
+        if SendMessageW(edit, 2269, 0, 0) != isize::from(enabled) {
+            return Err("Could not change text wrapping.".into());
         }
-        let style = WS_CHILD | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32
-            | (if enabled { 0 } else { WS_HSCROLL | ES_AUTOHSCROLL as u32 });
-        let mut candidate = PendingEdit(CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), ptr::null(),
-            style, 0, 28, 100, 100, hwnd, EDIT_ID as _, GetModuleHandleW(ptr::null()), ptr::null()));
-        if candidate.0.is_null() { return Err("Could not create the wrapped editor.".into()); }
-        if SetWindowSubclass(candidate.0, Some(edit_subclass), 1, state as usize) == 0 {
-            return Err("Could not initialize the wrapped editor.".into());
+        if let Err(error) = (*state).editor.borrow_mut().set_word_wrap(&(*state).id, enabled) {
+            SendMessageW(edit, 2268, previous as usize, 0);
+            return Err(error.to_string());
         }
-        SendMessageW(candidate.0, WM_SETFONT, (*state).font as usize, 0);
-        SendMessageW(candidate.0, EM_SETLIMITTEXT, 0, 0);
-        let styles = (ES_EX_ALLOWEOL_CR | ES_EX_ALLOWEOL_LF | ES_EX_ZOOMABLE) as usize;
-        SendMessageW(candidate.0, EM_SETEXTENDEDSTYLE, styles, styles as isize);
-        if SendMessageW(candidate.0, EM_GETEXTENDEDSTYLE, 0, 0) as usize & styles != styles {
-            return Err("The new editor cannot preserve line endings and zoom.".into());
+        if anchor >= 0 {
+            let y = SendMessageW(edit, 2165, 0, anchor); // SCI_POINTYFROMPOSITION
+            let height = SendMessageW(edit, 2279, 0, 0); // SCI_TEXTHEIGHT
+            if height > 0 { SendMessageW(edit, 2168, 0, y.div_euclid(height)); } // SCI_LINESCROLL
         }
-        SendMessageW(candidate.0, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT as usize, 0);
-        if SendMessageW(candidate.0, EM_SETZOOM, zoom_numerator as usize, zoom_denominator as isize) == 0 {
-            return Err("Could not preserve the current zoom level.".into());
-        }
-        let was_loading = (*state).loading.replace(true);
-        let result = (|| -> Result<(), String> {
-            if SetWindowTextW(candidate.0, wide(&current).as_ptr()) == 0 || read_edit(candidate.0).ok().as_deref() != Some(current.as_str()) {
-                return Err("The new editor could not display the original text exactly.".into());
-            }
-            SendMessageW(candidate.0, EM_SETSEL, selection.0 as usize, selection.1 as isize);
-            if edit_selection(candidate.0) != selection { return Err("Could not preserve the selection.".into()); }
-            (*state).editor.borrow_mut().set_word_wrap(&(*state).id, enabled).map_err(|error| error.to_string())?;
-            let new_edit = candidate.0;
-            candidate.0 = ptr::null_mut();
-            (*state).edit = new_edit;
-            DestroyWindow(old);
-            layout(hwnd, state);
-            ShowWindow(new_edit, SW_SHOWNA);
-            restore_view(new_edit, selection, first_character);
-            (*state).history_selection.set(edit_selection(new_edit));
-            SetFocus(new_edit);
-            Ok(())
-        })();
-        (*state).loading.set(was_loading);
+        (*state).history_selection.set(selection);
+        SetFocus(edit);
         update_status(state);
-        result
+        let _ = hwnd;
+        Ok(())
     }
 }
 
@@ -3105,6 +3270,11 @@ unsafe extern "system" fn window_proc(
         if state.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        if TASKBAR_BUTTON_CREATED.get().copied() == Some(msg) {
+            taskbar::button_created(hwnd);
+            queue_taskbar_sync();
+            return 0;
+        }
         if FIND_MESSAGE.get().copied() == Some(msg) && lparam != 0 {
             handle_find_dialog(hwnd, state, lparam as *const FINDREPLACEW);
             return 0;
@@ -3151,12 +3321,12 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_MEASUREITEM => {
-                if lparam != 0 && format_menu::measure(&mut *(lparam as *mut MEASUREITEMSTRUCT)) { return 1; }
+                if lparam != 0 && format_menu::measure(&mut *(lparam as *mut MEASUREITEMSTRUCT), state) { return 1; }
             }
             WM_DRAWITEM => {
                 if lparam != 0 {
                     let draw = &*(lparam as *const DRAWITEMSTRUCT);
-                    if format_menu::draw(draw) { return 1; }
+                    if format_menu::draw(draw, state) { return 1; }
                     if draw.CtlType == ODT_TAB && draw.CtlID == TAB_ID as u32
                         && !(*state).brushes[0].is_null() {
                         draw_tab(state, draw);
@@ -3165,8 +3335,11 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_NCMOUSEMOVE => { format_menu::mouse_move(hwnd, state); }
-            WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN => { format_menu::hide_tip(hwnd, state); }
+            WM_NCMOUSELEAVE => { format_menu::hide_tip(hwnd, state); }
+            WM_NCLBUTTONDOWN => { format_menu::hide_tip(hwnd, state); let blank = format_menu::blank_hit(hwnd, state); (*state).format_ignore_release.set(blank); if blank { return 0; } }
+            WM_NCLBUTTONUP => { if (*state).format_ignore_release.replace(false) { return 0; } }
             WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => { format_menu::hide_tip(hwnd, state); }
+            WM_ACTIVATE => { if taskbar::activate(hwnd) { queue_taskbar_sync(); } }
             WM_ACTIVATEAPP if wparam == 0 => { format_menu::hide_tip(hwnd, state); }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 if menu_icons::refresh_colors() {
@@ -3271,7 +3444,7 @@ unsafe extern "system" fn window_proc(
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
                 if id == EDIT_ID && code == EN_CHANGE as usize {
-                    if !(*state).loading.get() && !(*state).unicode_batch.get() && (*state).edit_operation_depth.get() == 0 {
+                    if !(*state).loading.get() && !(*state).ime_composing.get() && !(*state).unicode_batch.get() && (*state).edit_operation_depth.get() == 0 {
                         if !(*state).history_replaying.get() {
                             capture_edit_change(hwnd, state);
                         }
@@ -3387,12 +3560,8 @@ unsafe extern "system" fn window_proc(
                         Err(error) => alert(hwnd, &format!("Could not save the theme: {error}")),
                     }
                 } else if id == CMD_ZOOM_IN || id == CMD_ZOOM_OUT || id == CMD_ZOOM_RESET {
-                    let mut numerator = 0u32;
-                    let mut denominator = 0u32;
-                    if SendMessageW((*state).edit, EM_GETZOOM, &mut numerator as *mut _ as usize, &mut denominator as *mut _ as isize) == 0 || denominator == 0 {
-                        alert(hwnd, "Could not read the editor zoom level.");
-                    } else {
-                        let current = (u64::from(numerator) * 100 / u64::from(denominator)) as i32;
+                    {
+                        let current = (*state).zoom_percent.get() as i32;
                         let target = if id == CMD_ZOOM_RESET { 100 } else { (current + if id == CMD_ZOOM_IN { 10 } else { -10 }).clamp(10, 500) };
                         if SendMessageW((*state).edit, EM_SETZOOM, target as usize, 100) == 0 {
                             alert(hwnd, "Could not change the editor zoom level.");
@@ -3650,6 +3819,8 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             WM_NCDESTROY => {
+                taskbar::forget(hwnd);
+                queue_taskbar_sync();
                 format_menu::hide_tip(hwnd, state);
                 if !(*state).format_tip.is_null() && IsWindow((*state).format_tip) != 0 { DestroyWindow((*state).format_tip); }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3705,15 +3876,19 @@ unsafe fn editor_window(id: &str) -> HWND {
 
 unsafe fn open_tab_search(owner: HWND, editor: SharedEditor) -> Result<(), String> {
     unsafe {
+        let owner_state = data(owner);
+        if !owner_state.is_null() && !persist_edit(owner, owner_state) {
+            return Err("The current tab could not be preserved for search.".into());
+        }
         let theme = editor.borrow().theme();
         let settings = editor.borrow().all_tabs_settings().map_err(|error| error.to_string())?;
         let brushes = create_theme_brushes(theme).ok_or("Could not create search window colors")?;
         let state = Box::new(SearchData {
             editor, search: ptr::null_mut(), label: ptr::null_mut(), list: ptr::null_mut(), count: ptr::null_mut(),
-            open: ptr::null_mut(), close: ptr::null_mut(), pin: ptr::null_mut(), close_tab: ptr::null_mut(), settings, list_width: 0, saved_on_close: false,
+            open: ptr::null_mut(), close: ptr::null_mut(), pin: ptr::null_mut(), content: ptr::null_mut(), close_tab: ptr::null_mut(), settings, list_width: 0, saved_on_close: false,
             font: ptr::null_mut(), theme, brushes,
             rows: Vec::new(), visible: Vec::new(), sort_column: 2, ascending: true,
-            has_snapshot: false, incomplete: false, initialized: false,
+            has_snapshot: false, search_pending: false, pending_preview: None, incomplete: false, initialized: false,
         });
         let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(0, wide("RustNotepadTabSearch").as_ptr(), wide("All Tabs").as_ptr(),
@@ -3737,7 +3912,8 @@ unsafe fn search_layout(hwnd: HWND, state: *mut SearchData) {
         GetClientRect(hwnd, &mut rect);
         let width = (rect.right - 24).max(1);
         let bottom = rect.bottom;
-        MoveWindow((*state).label, 12, 10, width, 20, 1);
+        MoveWindow((*state).label, 12, 10, (width - 180).max(1), 20, 1);
+        MoveWindow((*state).content, rect.right - 180, 7, 168, 24, 1);
         MoveWindow((*state).search, 12, 31, width, 28, 1);
         MoveWindow((*state).list, 12, 67, width, (bottom - 152).max(1), 1);
         MoveWindow((*state).count, 12, bottom - 76, (rect.right - 170).max(1), 28, 1);
@@ -3754,10 +3930,18 @@ unsafe fn search_layout(hwnd: HWND, state: *mut SearchData) {
             if (*state).settings.columns.iter().all(|width| *width <= 24) {
                 let defaults = rust_notepad::workspace::AllTabsSettings::default().columns;
                 let total: i32 = defaults.iter().sum();
-                let first = available * defaults[0] / total;
-                let second = available * defaults[1] / total;
-                for (index, value) in [first, second, available - first - second].into_iter().enumerate() {
+                let remaining = (available - 96).max(3);
+                let first = remaining * defaults[0] / total;
+                let second = remaining * defaults[1] / total;
+                for (index, value) in [first, second, remaining - first - second].into_iter().enumerate() {
                     SendMessageW((*state).list, LVM_SETCOLUMNWIDTH, index, value as isize);
+                }
+            } else {
+                // Leave existing layouts intact when possible while making the new column visible.
+                let widths = [0, 1, 2].map(|column| SendMessageW((*state).list, LVM_GETCOLUMNWIDTH, column, 0) as i32);
+                let excess = (widths.iter().sum::<i32>() + 96 - available).max(0);
+                if excess > 0 && widths[1] > 60 {
+                    SendMessageW((*state).list, LVM_SETCOLUMNWIDTH, 1, (widths[1] - excess).max(60) as isize);
                 }
             }
             (*state).list_width = available;
@@ -3806,7 +3990,7 @@ unsafe fn search_sort_indicator(state: *mut SearchData) {
     unsafe {
         let header = SendMessageW((*state).list, LVM_GETHEADER, 0, 0) as HWND;
         if header.is_null() { return; }
-        for column in 0..3 {
+        for column in 0..4 {
             let mut item: HDITEMW = std::mem::zeroed();
             item.mask = HDI_FORMAT;
             if SendMessageW(header, HDM_GETITEMW, column, &mut item as *mut _ as isize) == 0 { continue; }
@@ -3822,6 +4006,7 @@ unsafe fn search_sort_indicator(state: *mut SearchData) {
 unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
     unsafe {
         if (*state).search.is_null() || (*state).list.is_null() { return; }
+        (*state).search_pending = false;
         let rebuild = rebuild || !(*state).has_snapshot;
         let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
         let selected_id = if selected >= 0 {
@@ -3836,31 +4021,46 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
             let editor = (*state).editor.borrow();
             let mut rows = Vec::new();
             for (number, window) in editor.windows().iter().enumerate() {
-                for tab in &window.tabs {
+                for (tab_index, tab) in window.tabs.iter().enumerate() {
                     let title = tab_title(tab);
                     let path = tab.path.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
                     let title_sort = if tab.dirty { title.strip_prefix("● ").unwrap_or(&title) } else { &title }.to_lowercase();
                     rows.push(SearchRow { window_id: window.id.clone(), tab_id: tab.id.clone(),
                         search_text: format!("{title}\n{path}\n{}", number + 1).to_lowercase(),
-                        title, title_sort, path_sort: path.to_lowercase(), path, window_number: number + 1 });
+                        title, title_sort, path_sort: path.to_lowercase(), path, window_number: number + 1, tab_index, size_bytes: tab.text.len() });
                 }
             }
             (*state).rows = rows;
             (*state).has_snapshot = true;
         }
+        let include_content = SendMessageW((*state).content, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+        let editor = (*state).editor.borrow();
         let mut matches: Vec<usize> = (&(*state).rows).iter().enumerate()
-            .filter(|(_, row)| query.is_empty() || row.search_text.contains(&query))
+            .filter(|(_, row)| {
+                query.is_empty() || row.search_text.contains(&query) || (include_content && editor.windows()
+                    .get(row.window_number - 1).filter(|window| window.id == row.window_id)
+                    .and_then(|window| window.tabs.get(row.tab_index))
+                    .filter(|tab| tab.id == row.tab_id)
+                    .is_some_and(|tab| tab.text.to_lowercase().contains(&query)))
+            })
             .map(|(index, _)| index).collect();
+        drop(editor);
         let rows = &(*state).rows;
         let column = (*state).sort_column;
         let ascending = (*state).ascending;
         matches.sort_by(|left, right| {
             let a = &rows[*left]; let b = &rows[*right];
             let order = match column { 0 => a.title_sort.cmp(&b.title_sort),
-                1 => a.path_sort.cmp(&b.path_sort), _ => a.window_number.cmp(&b.window_number) };
+                1 => a.path_sort.cmp(&b.path_sort), 3 => a.size_bytes.cmp(&b.size_bytes), _ => a.window_number.cmp(&b.window_number) };
             (if ascending { order } else { order.reverse() }).then_with(|| left.cmp(right))
         });
-        if !rebuild && !(*state).incomplete && matches.as_slice() == (&(*state).visible).as_slice() { return; }
+        if !rebuild && !(*state).incomplete && matches.as_slice() == (&(*state).visible).as_slice() {
+            let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) >= 0;
+            EnableWindow((*state).open, selected as i32);
+            EnableWindow((*state).close_tab, selected as i32);
+            SetWindowTextW((*state).count, wide(&format!("{} tabs", matches.len())).as_ptr());
+            return;
+        }
         SendMessageW((*state).list, WM_SETREDRAW, 0, 0);
         let mut item: LVITEMW = std::mem::zeroed();
         item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -3891,6 +4091,20 @@ unsafe fn refresh_search(state: *mut SearchData, rebuild: bool) {
     }
 }
 
+unsafe fn schedule_content_search(hwnd: HWND, state: *mut SearchData) {
+    unsafe {
+        KillTimer(hwnd, SEARCH_CONTENT_TIMER);
+        if SetTimer(hwnd, SEARCH_CONTENT_TIMER, 250, None) == 0 {
+            refresh_search(state, false);
+        } else {
+            (*state).search_pending = true;
+            EnableWindow((*state).open, 0);
+            EnableWindow((*state).close_tab, 0);
+            SetWindowTextW((*state).count, wide("Searching…").as_ptr());
+        }
+    }
+}
+
 unsafe fn open_search_result(hwnd: HWND, state: *mut SearchData) {
     unsafe {
         let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -3899,8 +4113,80 @@ unsafe fn open_search_result(hwnd: HWND, state: *mut SearchData) {
     }
 }
 
+unsafe fn cancel_search_preview(hwnd: HWND, state: *mut SearchData) {
+    unsafe {
+        KillTimer(hwnd, SEARCH_PREVIEW_TIMER);
+        (*state).pending_preview = None;
+    }
+}
+
+unsafe fn schedule_search_preview(hwnd: HWND, state: *mut SearchData) {
+    unsafe {
+        cancel_search_preview(hwnd, state);
+        if (*state).search_pending { return; }
+        let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let Some(index) = usize::try_from(selected).ok().and_then(|selected| (&(*state).visible).get(selected)).copied() else { return; };
+        let Some(row) = (&(*state).rows).get(index) else { return; };
+        (*state).pending_preview = Some((row.window_id.clone(), row.tab_id.clone(), std::time::Instant::now() + std::time::Duration::from_millis(180)));
+        if SetTimer(hwnd, SEARCH_PREVIEW_TIMER, 180, None) == 0 {
+            if let Some((_, _, deadline)) = &mut (*state).pending_preview { *deadline = std::time::Instant::now(); }
+            preview_search_result(hwnd, state);
+        }
+    }
+}
+
+unsafe extern "system" fn search_list_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        if message == WM_NCDESTROY { RemoveWindowSubclass(hwnd, Some(search_list_subclass), id); }
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        if message == WM_KEYDOWN && [VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT].contains(&(wparam as u16)) && IsWindow(hwnd) != 0 && GetFocus() == hwnd {
+            let parent = GetParent(hwnd);
+            let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut SearchData;
+            if !state.is_null() { schedule_search_preview(parent, state); }
+        }
+        result
+    }
+}
+
+unsafe fn preview_search_result(hwnd: HWND, state: *mut SearchData) {
+    unsafe {
+        let Some((pending_window, pending_tab, deadline)) = (*state).pending_preview.take() else { return; };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero() {
+            (*state).pending_preview = Some((pending_window, pending_tab, deadline));
+            let delay = remaining.as_millis().saturating_add(1).min(u128::from(u32::MAX)) as u32;
+            if SetTimer(hwnd, SEARCH_PREVIEW_TIMER, delay, None) == 0 { (*state).pending_preview = None; }
+            return;
+        }
+        if (*state).search_pending || GetFocus() != (*state).list { return; }
+        let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let Some(index) = usize::try_from(selected).ok().and_then(|selected| (&(*state).visible).get(selected)).copied() else { return; };
+        let Some(row) = (&(*state).rows).get(index) else { return; };
+        let window_id = row.window_id.clone();
+        let tab_id = row.tab_id.clone();
+        if window_id != pending_window || tab_id != pending_tab { return; }
+        let editor = (*state).editor.clone();
+        let mut target = editor_window(&window_id);
+        if target.is_null() {
+            if let Err(error) = editor.borrow_mut().select_tab(&window_id, &tab_id) {
+                alert(hwnd, &error.to_string()); refresh_search(state, true); return;
+            }
+            if let Err(error) = create_window_with_activation(editor, window_id.clone(), false) { alert(hwnd, &error); return; }
+            target = editor_window(&window_id);
+            if target.is_null() { alert(hwnd, "The selected window could not be opened."); return; }
+        } else {
+            let target_state = data(target);
+            if target_state.is_null() || !select_window_tab(target, target_state, &tab_id) { return; }
+        }
+        if IsIconic(target) != 0 || IsWindowVisible(target) == 0 { ShowWindow(target, SW_SHOWNOACTIVATE); }
+        let insert_after = if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 { HWND_TOP } else { hwnd };
+        SetWindowPos(target, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 unsafe fn open_search_row(hwnd: HWND, state: *mut SearchData, selected: usize) {
     unsafe {
+        cancel_search_preview(hwnd, state);
         let Some(index) = (&(*state).visible).get(selected).copied() else { return; };
         let Some(row) = (&(*state).rows).get(index) else { return; };
         let window_id = row.window_id.clone();
@@ -3971,6 +4257,9 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 (*state).search = CreateWindowExW(WS_EX_CLIENTEDGE, wide("EDIT").as_ptr(), ptr::null(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, 0, 100, 28,
                     hwnd, SEARCH_EDIT_ID as _, instance, ptr::null());
+                (*state).content = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Search content").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, 0, 168, 24,
+                    hwnd, SEARCH_CONTENT_ID as _, instance, ptr::null());
                 (*state).list = CreateWindowExW(WS_EX_CLIENTEDGE, wide("SysListView32").as_ptr(), ptr::null(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                     0, 0, 100, 100, hwnd, SEARCH_LIST_ID as _, instance, ptr::null());
@@ -3987,17 +4276,18 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 (*state).close_tab = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Close selected tab").as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 160, 30,
                     hwnd, SEARCH_CLOSE_TAB_ID as _, instance, ptr::null());
-                if [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab].iter().any(|handle| handle.is_null()) {
+                if [(*state).label, (*state).search, (*state).content, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab].iter().any(|handle| handle.is_null()) {
                     return -1;
                 }
+                if SetWindowSubclass((*state).list, Some(search_list_subclass), SEARCH_LIST_ID, 0) == 0 { return -1; }
                 (*state).font = CreateFontW(-16, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
                     DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
                 if (*state).font.is_null() { return -1; }
-                for control in [(*state).label, (*state).search, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab] {
+                for control in [(*state).label, (*state).search, (*state).content, (*state).list, (*state).count, (*state).open, (*state).close, (*state).pin, (*state).close_tab] {
                     SendMessageW(control, WM_SETFONT, (*state).font as usize, 1);
                 }
                 SendMessageW((*state).list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                for (index, (label, width)) in [("Tab", (*state).settings.columns[0]), ("File path", (*state).settings.columns[1]), ("Window", (*state).settings.columns[2])].iter().enumerate() {
+                for (index, (label, width)) in [("Tab", (*state).settings.columns[0]), ("File path", (*state).settings.columns[1]), ("Window", (*state).settings.columns[2]), ("Size", 96)].iter().enumerate() {
                     let mut text = wide(label);
                     let mut column: LVCOLUMNW = std::mem::zeroed();
                     column.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -4007,11 +4297,13 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 SendMessageW((*state).pin, BM_SETCHECK, if (*state).settings.keep_open { BST_CHECKED as usize } else { BST_UNCHECKED as usize }, 0);
                 SetWindowTheme((*state).pin, wide("").as_ptr(), wide("").as_ptr());
+                SetWindowTheme((*state).content, wide("").as_ptr(), wide("").as_ptr());
                 search_table_theme(state);
                 search_sort_indicator(state);
                 SendMessageW((*state).search, EM_SETCUEBANNER, 0, wide("Search tabs and file paths").as_ptr() as isize);
                 set_caption_theme(hwnd, (*state).theme);
                 (*state).initialized = true;
+                SEARCH_SIZE_WINDOWS.with(|windows| windows.borrow_mut().push(hwnd));
                 search_layout(hwnd, state);
                 return 0;
             }
@@ -4023,8 +4315,13 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             WM_SIZE => { if (*state).initialized && wparam != SIZE_MINIMIZED as usize { search_layout(hwnd, state); } return 0; }
             WM_EXITSIZEMOVE => { if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); } return 0; }
-            WM_ACTIVATE => { if (*state).initialized && (wparam & 0xffff) != WA_INACTIVE as usize { refresh_search(state, true); } }
-            APP_SEARCH_REFRESH => { refresh_search(state, true); return 0; }
+            WM_ACTIVATE => {
+                if (wparam & 0xffff) == WA_INACTIVE as usize { cancel_search_preview(hwnd, state); }
+                else if (*state).initialized { KillTimer(hwnd, SEARCH_CONTENT_TIMER); refresh_search(state, true); }
+            }
+            APP_SEARCH_REFRESH => { KillTimer(hwnd, SEARCH_CONTENT_TIMER); refresh_search(state, true); return 0; }
+            WM_TIMER if wparam == SEARCH_CONTENT_TIMER => { KillTimer(hwnd, SEARCH_CONTENT_TIMER); refresh_search(state, false); return 0; }
+            WM_TIMER if wparam == SEARCH_PREVIEW_TIMER => { KillTimer(hwnd, SEARCH_PREVIEW_TIMER); preview_search_result(hwnd, state); return 0; }
             WM_ERASEBKGND => {
                 let mut rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
@@ -4033,7 +4330,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
                 let colors = palette((*state).theme);
-                let is_label = lparam as HWND == (*state).count || lparam as HWND == (*state).label || lparam as HWND == (*state).pin;
+                let is_label = lparam as HWND == (*state).count || lparam as HWND == (*state).label || lparam as HWND == (*state).pin || lparam as HWND == (*state).content;
                 let index = if is_label { 1 } else { 0 };
                 SetTextColor(wparam as _, colors.text);
                 SetBkColor(wparam as _, colors.colors[index]);
@@ -4048,21 +4345,29 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     set_caption_theme(hwnd, theme);
                     search_table_theme(state);
                     InvalidateRect(hwnd, ptr::null(), 1);
-                    for control in [(*state).label, (*state).search, (*state).list, (*state).count] { InvalidateRect(control, ptr::null(), 1); }
+                    for control in [(*state).label, (*state).search, (*state).content, (*state).list, (*state).count] { InvalidateRect(control, ptr::null(), 1); }
                 } else { alert(hwnd, "Could not apply the selected theme to tab search."); }
                 return 0;
             }
             WM_COMMAND => {
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
-                if id == SEARCH_EDIT_ID && code == EN_CHANGE as usize { refresh_search(state, false); }
+                if (id == SEARCH_EDIT_ID && code == EN_CHANGE as usize) || (id == SEARCH_CONTENT_ID && code == BN_CLICKED as usize) {
+                    cancel_search_preview(hwnd, state);
+                    if SendMessageW((*state).content, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
+                        schedule_content_search(hwnd, state);
+                    } else {
+                        KillTimer(hwnd, SEARCH_CONTENT_TIMER);
+                        refresh_search(state, false);
+                    }
+                }
                 else if id == SEARCH_PIN_ID && code == BN_CLICKED as usize {
                     let topmost = if SendMessageW((*state).pin, BM_GETCHECK, 0, 0) == BST_CHECKED as isize { HWND_TOPMOST } else { HWND_NOTOPMOST };
                     SetWindowPos(hwnd, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); }
                 }
-                else if id == SEARCH_CLOSE_TAB_ID && code == BN_CLICKED as usize { close_search_result(hwnd, state); }
-                else if id == IDOK as usize { open_search_result(hwnd, state); }
+                else if id == SEARCH_CLOSE_TAB_ID && code == BN_CLICKED as usize && !(*state).search_pending { close_search_result(hwnd, state); }
+                else if id == IDOK as usize { KillTimer(hwnd, SEARCH_CONTENT_TIMER); refresh_search(state, false); open_search_result(hwnd, state); }
                 else if id == IDCANCEL as usize { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
                 return 0;
             }
@@ -4075,7 +4380,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                         let text = usize::try_from(item.iItem).ok().and_then(|index| (&(*state).visible).get(index))
                             .and_then(|index| (&(*state).rows).get(*index))
                             .map(|row| match item.iSubItem { 0 => row.title.clone(), 1 => row.path.clone(),
-                                2 => row.window_number.to_string(), _ => String::new() }).unwrap_or_default();
+                                2 => row.window_number.to_string(), 3 => format_tab_size(row.size_bytes), _ => String::new() }).unwrap_or_default();
                         let mut units: Vec<u16> = text.encode_utf16().take(item.cchTextMax.saturating_sub(1) as usize).collect();
                         if units.last().is_some_and(|unit| (0xd800..=0xdbff).contains(unit)) { units.pop(); }
                         ptr::copy_nonoverlapping(units.as_ptr(), item.pszText, units.len());
@@ -4085,7 +4390,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 if header.code == LVN_COLUMNCLICK {
                     let column = (*(lparam as *const NMLISTVIEW)).iSubItem;
-                    if (0..3).contains(&column) {
+                    if (0..4).contains(&column) {
                         let column = column as usize;
                         if (*state).sort_column == column { (*state).ascending = !(*state).ascending; }
                         else { (*state).sort_column = column; (*state).ascending = true; }
@@ -4095,6 +4400,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     return 0;
                 }
                 if header.code == NM_DBLCLK {
+                    if (*state).search_pending { return 0; }
                     let action = &*(lparam as *const NMITEMACTIVATE);
                     let mut hit: LVHITTESTINFO = std::mem::zeroed();
                     hit.pt = action.ptAction;
@@ -4104,10 +4410,20 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     }
                     return 0;
                 }
+                if header.code == NM_CLICK {
+                    let action = &*(lparam as *const NMITEMACTIVATE);
+                    let mut hit: LVHITTESTINFO = std::mem::zeroed();
+                    hit.pt = action.ptAction;
+                    let index = SendMessageW((*state).list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
+                    if index >= 0 && (hit.flags & (LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON)) != 0 {
+                        schedule_search_preview(hwnd, state);
+                    }
+                    return 0;
+                }
                 if header.code == LVN_ITEMCHANGED {
                     let selected = SendMessageW((*state).list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                    EnableWindow((*state).open, i32::from(selected >= 0));
-                    EnableWindow((*state).close_tab, i32::from(selected >= 0));
+                    EnableWindow((*state).open, i32::from(selected >= 0 && !(*state).search_pending));
+                    EnableWindow((*state).close_tab, i32::from(selected >= 0 && !(*state).search_pending));
                     return 0;
                 }
                 return 0;
@@ -4115,6 +4431,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             WM_CLOSE => { if let Err(error) = save_search_settings(hwnd, state) { alert(hwnd, &error); } else { (*state).saved_on_close = true; DestroyWindow(hwnd); } return 0; }
             WM_DESTROY => { if (*state).initialized && !(*state).saved_on_close { if let Err(error) = save_search_settings(hwnd, state) { alert(ptr::null_mut(), &format!("Could not remember All Tabs layout: {error}")); } } return 0; }
             WM_NCDESTROY => {
+                SEARCH_SIZE_WINDOWS.with(|windows| windows.borrow_mut().retain(|window| *window != hwnd));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if (*state).initialized { drop(Box::from_raw(state)); }
             }

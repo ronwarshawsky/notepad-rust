@@ -54,7 +54,9 @@ unsafe fn append_item(menu: HMENU, position: usize, id: usize, label: &str, subm
 }
 
 pub unsafe fn append(menu: HMENU) -> Result<(), &'static str> {
-    unsafe { for (position, (id, label, _)) in ITEMS.iter().enumerate() { append_item(menu, FIRST_ITEM + position, *id, label, ptr::null_mut())?; } }
+    unsafe {
+        for (position, (id, label, _)) in ITEMS.iter().enumerate() { append_item(menu, FIRST_ITEM + position, *id, label, ptr::null_mut())?; }
+    }
     Ok(())
 }
 
@@ -72,13 +74,22 @@ pub unsafe fn adjust(hwnd: HWND, state: *mut WindowData, width: i32) {
         let (mut first, mut view) = (std::mem::zeroed(), std::mem::zeroed());
         if GetMenuItemRect(hwnd, menu, 0, &mut first) == 0 || GetMenuItemRect(hwnd, menu, 4, &mut view) == 0 { return; }
         let base = view.right - first.left;
+        let item_width = ITEMS.iter().find_map(|item| item_rect(hwnd, item.0))
+            .or_else(|| item_rect(hwnd, MORE_ID)).map(|rect| rect.right - rect.left).filter(|width| *width >= 30).unwrap_or(44);
+        let padding = item_width - 30;
         // When even the More icon cannot fit, put the commands in View so
         // the native menu bar does not acquire a second row.
-        let visible = if width < base + 46 { 8 }
-            else if width >= base + 7 * 30 + 12 { 7 }
-            else { ((width - base - 46) / 30).clamp(0, 6) as usize };
-        if visible == (*state).format_visible.get() { return; }
+        let visible = if width < base + item_width + 16 { 8 }
+            else if width >= base + 7 * item_width + 12 { 7 }
+            else { ((width - base - item_width - 16) / item_width).clamp(0, 6) as usize };
+        let group_width = if visible == 8 { 0 } else if visible == 7 { 7 * item_width } else { (visible as i32 + 1) * item_width };
+        let desired_gap = if visible == 8 { 0 } else { ((width - group_width) / 2 - base).max(0).min((width - base - group_width - 12).max(0)) };
+        let gap = desired_gap;
+        if visible == (*state).format_visible.get() && gap == (*state).format_gap.get() { return; }
         (*state).format_layout_busy.set(true);
+        (*state).format_gap.set(gap);
+        (*state).format_padding.set(padding);
+        (*state).format_lead.set(if visible == 8 { 0 } else if visible == 0 { MORE_ID } else { FORMAT_HEADING_ID });
         hide_tip(hwnd, state);
         let view_menu = GetSubMenu(menu, 4);
         if !(*state).format_view_menu.is_null() && !view_menu.is_null() {
@@ -98,8 +109,9 @@ pub unsafe fn adjust(hwnd: HWND, state: *mut WindowData, width: i32) {
         }
         let mut success = true;
         let direct = if visible == 8 { 0 } else { visible };
+        let start = FIRST_ITEM;
         for (position, (id, label, _)) in ITEMS.iter().take(direct).enumerate() {
-            if append_item(menu, FIRST_ITEM + position, *id, label, ptr::null_mut()).is_err() { success = false; break; }
+            if append_item(menu, start + position, *id, label, ptr::null_mut()).is_err() { success = false; break; }
         }
         if success && direct < ITEMS.len() {
             let popup = CreatePopupMenu();
@@ -111,7 +123,7 @@ pub unsafe fn adjust(hwnd: HWND, state: *mut WindowData, width: i32) {
                 if success && visible == 8 {
                     if view_menu.is_null() || AppendMenuW(view_menu, MF_POPUP, popup as usize, wide("Formatting").as_ptr()) == 0 { success = false; }
                     else { (*state).format_view_menu = popup; }
-                } else if success && append_item(menu, FIRST_ITEM + direct, MORE_ID, "More formatting options", popup).is_err() { success = false; }
+                } else if success && append_item(menu, start + direct, MORE_ID, "More formatting options", popup).is_err() { success = false; }
                 if !success { DestroyMenu(popup); }
             }
         }
@@ -124,22 +136,27 @@ pub unsafe fn adjust(hwnd: HWND, state: *mut WindowData, width: i32) {
     }
 }
 
-pub unsafe fn measure(item: &mut MEASUREITEMSTRUCT) -> bool {
+pub unsafe fn measure(item: &mut MEASUREITEMSTRUCT, state: *mut WindowData) -> bool {
     if item.CtlType != ODT_MENU || symbol(item.itemID as usize).is_none() { return false; }
-    item.itemWidth = 30;
-    item.itemHeight = 22;
+    item.itemWidth = 30 + if item.itemID as usize == unsafe { (*state).format_lead.get() } { unsafe { (*state).format_gap.get().max(0) as u32 } } else { 0 };
+    item.itemHeight = 32;
     true
 }
 
-pub unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
+pub unsafe fn draw(item: &DRAWITEMSTRUCT, state: *mut WindowData) -> bool {
     unsafe {
-        let Some(symbol) = symbol(item.itemID as usize) else { return false; };
         if item.CtlType != ODT_MENU { return false; }
+        let Some(symbol) = symbol(item.itemID as usize) else { return false; };
         let selected = item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0;
         let background = if selected { COLOR_HIGHLIGHT } else { COLOR_MENU };
         let foreground = if item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0 { COLOR_GRAYTEXT }
             else if selected { COLOR_HIGHLIGHTTEXT } else { COLOR_MENUTEXT };
-        FillRect(item.hDC, &item.rcItem, GetSysColorBrush(background));
+        let mut icon_rect = item.rcItem;
+        if item.itemID as usize == (*state).format_lead.get() && (*state).format_gap.get() > 0 {
+            FillRect(item.hDC, &item.rcItem, GetSysColorBrush(COLOR_MENU));
+            icon_rect.left = (icon_rect.right - 30 - (*state).format_padding.get()).max(icon_rect.left);
+        }
+        FillRect(item.hDC, &icon_rect, GetSysColorBrush(background));
         let height = (item.rcItem.bottom - item.rcItem.top - 5).clamp(12, 24);
         let font = CreateFontW(-height, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
             DEFAULT_CHARSET as u32, 0, 0, 4, 0, wide("Segoe MDL2 Assets").as_ptr());
@@ -148,7 +165,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
         let old = SelectObject(item.hDC, font as _);
         SetBkMode(item.hDC, TRANSPARENT as i32);
         SetTextColor(item.hDC, GetSysColor(foreground));
-        let mut rect = item.rcItem;
+        let mut rect = icon_rect;
         let glyph = [symbol, 0];
         DrawTextW(item.hDC, glyph.as_ptr(), 1, &mut rect, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
         SelectObject(item.hDC, old);
@@ -158,7 +175,7 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT) -> bool {
     }
 }
 
-pub unsafe fn item_rect(hwnd: HWND, id: usize) -> Option<windows_sys::Win32::Foundation::RECT> {
+unsafe fn raw_item_rect(hwnd: HWND, id: usize) -> Option<windows_sys::Win32::Foundation::RECT> {
     unsafe {
         let menu = GetMenu(hwnd);
         if menu.is_null() { return None; }
@@ -170,6 +187,27 @@ pub unsafe fn item_rect(hwnd: HWND, id: usize) -> Option<windows_sys::Win32::Fou
         })?;
         let mut rect = std::mem::zeroed();
         (GetMenuItemRect(hwnd, menu, position as u32, &mut rect) != 0).then_some(rect)
+    }
+}
+
+pub unsafe fn item_rect(hwnd: HWND, id: usize) -> Option<windows_sys::Win32::Foundation::RECT> {
+    unsafe {
+        let mut rect = raw_item_rect(hwnd, id)?;
+        let state = data(hwnd);
+        if !state.is_null() && (*state).format_lead.get() == id && (*state).format_gap.get() > 0 {
+            rect.left = (rect.right - 30 - (*state).format_padding.get()).max(rect.left);
+        }
+        Some(rect)
+    }
+}
+
+pub unsafe fn blank_hit(hwnd: HWND, state: *mut WindowData) -> bool {
+    unsafe {
+        let id = (*state).format_lead.get();
+        if id == 0 || (*state).format_gap.get() <= 0 { return false; }
+        let (Some(raw), Some(icon)) = (raw_item_rect(hwnd, id), item_rect(hwnd, id)) else { return false; };
+        let mut point = std::mem::zeroed();
+        GetCursorPos(&mut point) != 0 && point.x >= raw.left && point.x < icon.left && point.y >= raw.top && point.y < raw.bottom
     }
 }
 

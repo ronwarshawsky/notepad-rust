@@ -17,6 +17,7 @@
             <File Id="NRExe" Name="rust-notepad.exe" Source="$(var.ExePath)" />
             <File Id="NRLicense" Name="LICENSE.txt" Source="$(var.LicensePath)" />
             <File Id="NotepadManagerLicense" Name="NOTEPAD-MANAGER-LICENSE.txt" Source="$(var.NotepadManagerLicensePath)" />
+            <File Id="ScintillaLicense" Name="SCINTILLA-LICENSE.txt" Source="$(var.ScintillaLicensePath)" />
             <Shortcut Id="NRShortcut" Directory="NRMenu" Name="NR - Rust Notepad"
                       Target="[#NRExe]" WorkingDirectory="INSTALLFOLDER" />
             <RemoveFolder Id="RemoveNRMenu" Directory="NRMenu" On="uninstall" />

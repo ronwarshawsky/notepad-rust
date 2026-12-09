@@ -35,7 +35,7 @@ if not exist "%NR_WIX_UI%" (
     if errorlevel 1 (popd & goto :failed)
     popd
 )
-"%NR_WIX_EXE%" build "%~dp0installer\nr.wxs" -ext "%NR_WIX_UI%" -arch x64 -d "Version=%NR_VERSION%" -d "ExePath=%NR_BUILD_TARGET%\x86_64-pc-windows-msvc\release\rust-notepad.exe" -d "LicensePath=%~dp0LICENSE" -d "NotepadManagerLicensePath=%~dp0NOTEPAD-MANAGER-LICENSE" -d "LicenseRtfPath=%~dp0target\installer\nr-license.rtf" -o "%~dp0target\installer\nr-%NR_VERSION%-x64.msi"
+"%NR_WIX_EXE%" build "%~dp0installer\nr.wxs" -ext "%NR_WIX_UI%" -arch x64 -d "Version=%NR_VERSION%" -d "ExePath=%NR_BUILD_TARGET%\x86_64-pc-windows-msvc\release\rust-notepad.exe" -d "LicensePath=%~dp0LICENSE" -d "NotepadManagerLicensePath=%~dp0NOTEPAD-MANAGER-LICENSE" -d "ScintillaLicensePath=%~dp0vendor\scintilla\License.txt" -d "LicenseRtfPath=%~dp0target\installer\nr-license.rtf" -o "%~dp0target\installer\nr-%NR_VERSION%-x64.msi"
 if errorlevel 1 goto :failed
 echo Created %~dp0target\installer\nr-%NR_VERSION%-x64.msi
 popd

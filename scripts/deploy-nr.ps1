@@ -37,7 +37,7 @@ try {
         try { $sourceStream.CopyTo($stageStream); $stageStream.Flush($true) } finally { $stageStream.Dispose() }
     } finally { $sourceStream.Dispose() }
     if ((Get-NRSha256 $buildExe) -ne (Get-NRSha256 $stage)) { throw 'The staged executable does not match the release build.' }
-    foreach ($license in @(@('LICENSE', 'LICENSE.txt'), @('NOTEPAD-MANAGER-LICENSE', 'NOTEPAD-MANAGER-LICENSE.txt'))) {
+    foreach ($license in @(@('LICENSE', 'LICENSE.txt'), @('NOTEPAD-MANAGER-LICENSE', 'NOTEPAD-MANAGER-LICENSE.txt'), @('vendor\scintilla\License.txt', 'SCINTILLA-LICENSE.txt'))) {
         $sourceLicense = Join-Path $root $license[0]
         $installedLicense = Join-Path $install $license[1]
         Copy-Item -LiteralPath $sourceLicense -Destination $installedLicense -Force -ErrorAction Stop

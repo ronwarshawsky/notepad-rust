@@ -29,3 +29,7 @@ pub mod print_format;
 pub mod markdown;
 pub mod markdown_edit;
 pub mod line_projection;
+#[cfg(windows)]
+pub mod scintilla_offsets;
+#[cfg(windows)]
+pub mod scintilla_compat;

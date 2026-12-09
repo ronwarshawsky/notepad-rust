@@ -171,7 +171,7 @@ unsafe fn assign(menu: HMENU, index: u32, symbol: u16) -> Result<(), &'static st
 
 pub unsafe fn apply_tray(menu: HMENU) -> Result<(), &'static str> {
     unsafe {
-        for (index, symbol) in [(0, 0xE8A9), (1, 0xE711), (3, 0xE8BB)] { assign(menu, index, symbol)?; }
+        for (index, symbol) in [(0, 0xE8A9), (1, 0xE711), (2, 0xE8A7), (4, 0xE8BB)] { assign(menu, index, symbol)?; }
         Ok(())
     }
 }
@@ -198,6 +198,7 @@ unsafe fn apply_level(menu: HMENU, top_level: bool) -> Result<(), &'static str> 
                 if first == u32::MAX { 0 } else { first as usize }
             };
             if !item.hSubMenu.is_null() { apply_level(item.hSubMenu, false)?; }
+            if top_level && item.fType & MFT_OWNERDRAW != 0 { continue; }
             let symbol = if top_level {
                 [0xE8B7, 0xE70F, 0xE8C1, 0xE713, 0xE890].get(index as usize).copied().or_else(|| glyph(id)).unwrap_or(0xE713)
             } else { glyph(id).unwrap_or(0xE713) };

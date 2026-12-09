@@ -2,6 +2,7 @@ param([Parameter(Mandatory = $true)][string] $OutputPath)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $content = [IO.File]::ReadAllText((Join-Path $root 'LICENSE')) + "`r`n`r`nThird-party notice:`r`n`r`n" + [IO.File]::ReadAllText((Join-Path $root 'NOTEPAD-MANAGER-LICENSE'))
+$content += "`r`n`r`nScintilla third-party notice:`r`n`r`n" + [IO.File]::ReadAllText((Join-Path $root 'vendor\scintilla\License.txt'))
 $rtf = [Text.StringBuilder]::new('{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs18 ')
 for ($index = 0; $index -lt $content.Length; $index++) {
     $unit = [int]$content[$index]
