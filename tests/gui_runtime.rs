@@ -3079,6 +3079,10 @@ fn spelling_an_empty_tab_then_typing_uses_the_actual_provider_and_recovers() {
     };
     let language = unsafe { GetDlgItem(dialog, 501) };
     let status = unsafe { GetDlgItem(dialog, 508) };
+    while read(status).contains("Checking spelling") {
+        assert!(Instant::now() < deadline, "initial spelling check did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
     send(unsafe { GetDlgItem(dialog, 511) }, BM_CLICK, 0, 0);
     assert!(read(status).contains("Select the word"));
     send(language, WM_SETTEXT, 0, wide("zxx-ZZ").as_ptr() as isize);
@@ -3343,6 +3347,15 @@ fn spelling_adds_a_unique_word_to_windows_dictionary_and_removes_it_afterward() 
     }
     let mut app = start(&session);
     let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    send(edit, WM_CHAR, ' ' as usize, 0);
+    let underline_deadline = Instant::now() + Duration::from_secs(30);
+    while send(edit, 2507, 8, 0) == 0 {
+        assert!(Instant::now() < underline_deadline, "synthetic word was not underlined");
+        thread::sleep(Duration::from_millis(25));
+    }
     send(windows[0], WM_COMMAND, 172, 0);
     let deadline = Instant::now() + Duration::from_secs(30);
     let dialog = loop {
@@ -3380,7 +3393,7 @@ fn spelling_adds_a_unique_word_to_windows_dictionary_and_removes_it_afterward() 
         assert!(Instant::now() < deadline, "the dictionary update was not confirmed in the dialog");
         thread::sleep(Duration::from_millis(25));
     }
-    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    assert_eq!(send(edit, 2507, 8, 0), 0, "adding the word should remove its underline");
     send(edit, EM_SETSEL, 0, word.encode_utf16().count() as isize);
     let remove = unsafe { GetDlgItem(dialog, 511) };
     assert!(!remove.is_null());
@@ -3509,6 +3522,256 @@ fn spelling_ignore_all_uses_windows_provider_without_changing_document_or_dictio
 
 #[test]
 #[ntest::timeout(90000)]
+fn completed_words_are_underlined_without_changing_text_or_undo() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-typing.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let first = window.tabs[0].id.clone();
+        let other = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &other, "other tab".into(), 0, 0).unwrap();
+        editor.select_tab(&id, &first).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    let read = |window: HWND| {
+        let length = send(window, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; length + 1];
+        let n = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    };
+    let indicator = |position| send(edit, 2507, 8, position); // SCI_INDICATORVALUEAT
+    for ch in "Prodiction".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(indicator(0), 0, "an unfinished word should not be checked");
+    send(edit, WM_CHAR, ',' as usize, 0);
+    for ch in " spelling ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    for ch in "spelinggg\t".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while indicator(0) == 0 || indicator(21) == 0 {
+        assert!(Instant::now() < deadline, "completed misspellings were not underlined: {} / {}", indicator(0), indicator(21));
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(indicator(12), 0, "a correctly spelled word should not be underlined");
+    assert_eq!(read(edit), "Prodiction, spelling spelinggg\t");
+    let tabs = unsafe { GetDlgItem(windows[0], 202) };
+    let select_tab = |x: isize, expected: &str| {
+        let point = (12isize << 16) | x;
+        unsafe { assert_ne!(PostMessageW(tabs, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(tabs, WM_LBUTTONUP, 0, point), 0); }
+        while read(edit) != expected {
+            assert!(Instant::now() < deadline, "tab did not become active");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    select_tab(300, "other tab");
+    assert_eq!(indicator(0), 0, "underlines should not leak into another tab");
+    select_tab(80, "Prodiction, spelling spelinggg\t");
+    assert_ne!(indicator(0), 0, "returning to the tab should restore its underline");
+    assert_ne!(indicator(21), 0, "returning to the tab should restore its other underline");
+    send(windows[0], WM_COMMAND, 172, 0);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let word = unsafe { GetDlgItem(dialog, 502) };
+    while read(word) != "Prodiction" {
+        assert!(Instant::now() < deadline, "the first issue did not appear");
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(dialog, WM_COMMAND, 506, 0);
+    while read(word) != "spelinggg" {
+        assert!(Instant::now() < deadline, "the next issue did not appear");
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(dialog, WM_COMMAND, 509, 0);
+    assert_eq!(indicator(21), 0, "ignoring a word should remove its underline");
+    assert_ne!(indicator(0), 0, "ignoring one word should retain other underlines");
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    send(edit, EM_SETSEL, 0, 10);
+    send(edit, EM_REPLACESEL, 1, wide("Prediction").as_ptr() as isize);
+    assert_eq!(indicator(0), 0, "editing a marked word should clear its old underline");
+    assert_eq!(read(edit), "Prediction, spelling spelinggg\t");
+    assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
+    assert_eq!(read(edit), "Prodiction, spelling spelinggg\t");
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    for ch in " Prodiction ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, (end - 1) as usize, end);
+    send(edit, WM_CLEAR, 0, 0);
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(indicator(32), 0, "a word made unfinished before the result arrives should not be underlined");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"), "this test moves the background desktop pointer");
+    let suggestion = rust_notepad::spellcheck::suggestions("en-US", "senderx").unwrap().into_iter().next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-tip.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, "🦀 ".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    for ch in "senderx ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(edit, 2507, 8, 5) == 0 {
+        assert!(Instant::now() < deadline, "the test word was not underlined");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let x = send(edit, 2164, 0, 5) as i32 + 5; // SCI_POINTXFROMPOSITION
+    let y = send(edit, 2165, 0, 5) as i32 + 6; // SCI_POINTYFROMPOSITION
+    let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+    unsafe { assert_ne!(ClientToScreen(edit, &mut point), 0); assert_ne!(SetCursorPos(point.x, point.y), 0); }
+    send(edit, WM_MOUSEMOVE, 0, ((y as isize) << 16) | x as isize);
+    let calltip = loop {
+        if let Some(window) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "CallTip"
+        }) { break window; }
+        assert!(Instant::now() < deadline, "hovering did not show the spelling suggestion");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let mut rect = unsafe { std::mem::zeroed() };
+    unsafe { assert_ne!(GetWindowRect(calltip, &mut rect), 0); assert_ne!(SetCursorPos(rect.left + 10, rect.top + 5), 0); }
+    send(calltip, WM_LBUTTONDOWN, 1, (5 << 16) | 10);
+    let read = || {
+        let len = send(edit, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let count = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    assert_eq!(read(), format!("🦀 {suggestion} "));
+    assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
+    assert_eq!(read(), "🦀 senderx ");
+    assert_ne!(send(edit, 2507, 8, 5), 0, "undo should restore the misspelling underline");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn spelling_dialog_navigates_next_and_previous_across_document_boundaries() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-navigation.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, "senderx and spelinggg".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    send(windows[0], WM_COMMAND, 172, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let read = |id| {
+        let control = unsafe { GetDlgItem(dialog, id) };
+        let len = send(control, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let count = send(control, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    let wait_for = |id, expected: &str| {
+        while !read(id).contains(expected) {
+            assert!(Instant::now() < deadline, "expected {expected}, got word {:?} and status {:?}", read(502), read(508));
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_for(502, "senderx");
+    send(dialog, WM_COMMAND, 506, 0); // Next
+    wait_for(502, "spelinggg");
+    send(dialog, WM_COMMAND, 512, 0); // Previous
+    wait_for(502, "senderx");
+    send(dialog, WM_COMMAND, 506, 0);
+    wait_for(502, "spelinggg");
+    send(dialog, WM_COMMAND, 506, 0);
+    wait_for(508, "No more spelling issues");
+    send(dialog, WM_COMMAND, 512, 0);
+    wait_for(502, "spelinggg");
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn spelling_dialog_automatically_finds_and_corrects_the_reported_word() {
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-auto.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, "🦀 Prodiction".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let edit = unsafe { GetDlgItem(hwnd, 201) };
+    send(hwnd, WM_COMMAND, 172, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "RustNotepadSpelling"
+        }) { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let control = |id| unsafe { GetDlgItem(dialog, id) };
+    let read = |window: HWND| {
+        let length = send(window, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; length + 1];
+        let n = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..n]).unwrap()
+    };
+    assert_eq!(read(control(501)), "en-US", "this runtime case requires the en-US default locale");
+    while read(control(502)) != "Prodiction" {
+        assert!(Instant::now() < deadline, "opening the dialog did not check the word: {}", read(control(508)));
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(send(control(503), LB_GETCOUNT, 0, 0) > 0, "Windows should supply suggestions");
+    assert_eq!(send(edit, EM_GETSEL, 0, 0), (13 << 16) | 3, "the misspelling should be selected using UTF-16 offsets");
+    send(control(504), WM_SETTEXT, 0, wide("Prediction").as_ptr() as isize);
+    send(dialog, WM_COMMAND, 507, 0);
+    assert_eq!(read(edit), "🦀 Prediction");
+    assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
+    assert_eq!(read(edit), "🦀 Prodiction");
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn native_spelling_dialog_checks_replaces_and_undoes_without_overwriting_stale_text() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -3541,6 +3804,10 @@ fn native_spelling_dialog_checks_replaces_and_undoes_without_overwriting_stale_t
         let n = send(window, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
         String::from_utf16(&text[..n]).unwrap()
     };
+    while read(control(508)).contains("Checking spelling") {
+        assert!(Instant::now() < deadline, "initial spelling check did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
     for (command, color) in [(151, 0x00251f1c), (152, 0x0059534e), (150, 0x00ece7e3)] {
         send(hwnd, WM_COMMAND, command, 0);
         loop {

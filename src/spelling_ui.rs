@@ -11,12 +11,13 @@ const WORD: usize = 502;
 const SUGGESTIONS: usize = 503;
 const REPLACEMENT: usize = 504;
 const CHECK: usize = 505;
-const SKIP: usize = 506;
+const NEXT: usize = 506;
 const REPLACE: usize = 507;
 const STATUS: usize = 508;
 const IGNORE_ALL: usize = 509;
 const ADD_DICTIONARY: usize = 510;
 const REMOVE_DICTIONARY: usize = 511;
+const PREVIOUS: usize = 512;
 const TIMER: usize = 1;
 
 thread_local! {
@@ -26,9 +27,17 @@ thread_local! {
 
 pub(super) fn forget_tab(tab: &str) {
     IGNORED.with(|ignored| { ignored.borrow_mut().remove(tab); });
+    auto_spelling::forget_tab(tab);
+}
+
+pub(super) fn ignored(tab: &str, language: &str) -> Vec<String> {
+    IGNORED.with(|words| words.borrow().get(tab)
+        .and_then(|languages| languages.get(&language.to_ascii_lowercase())).cloned().unwrap_or_default())
 }
 
 struct Finding { issue: Issue, word: String, suggestions: Vec<String> }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction { Next, Previous }
 #[derive(Clone, Copy)]
 enum DictionaryAction { Add, Remove }
 impl DictionaryAction {
@@ -36,7 +45,7 @@ impl DictionaryAction {
         match self { Self::Add => "Added to the Windows dictionary.", Self::Remove => "Removed from the Windows dictionary." }
     }
 }
-enum WorkerResult { Checked(Option<Finding>), DictionaryUpdated { cursor: u32, action: DictionaryAction } }
+enum WorkerResult { Checked(Option<Finding>), DictionaryUpdated { cursor: u32, action: DictionaryAction, word: String } }
 struct DialogState {
     owner: HWND,
     tab: String,
@@ -45,6 +54,8 @@ struct DialogState {
     finding: Option<Finding>,
     pending: Option<Receiver<Result<WorkerResult, String>>>,
     dictionary_notice: Option<DictionaryAction>,
+    cursor: u32,
+    direction: Direction,
 }
 
 pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
@@ -77,6 +88,8 @@ pub unsafe fn open(owner: HWND, parent: *mut WindowData) -> Result<(), String> {
         (*parent).spelling = dialog;
         ShowWindow(dialog, SW_SHOW);
         SetFocus(GetDlgItem(dialog, LANGUAGE as i32));
+        // Opening the spelling dialog is itself the request to check the tab.
+        SendMessageW(dialog, WM_COMMAND, CHECK, 0);
         Ok(())
     }
 }
@@ -98,7 +111,8 @@ unsafe fn status(hwnd: HWND, text: &str) { unsafe { SetWindowTextW(GetDlgItem(hw
 unsafe fn ready(hwnd: HWND, enabled: bool) {
     unsafe {
         EnableWindow(GetDlgItem(hwnd, CHECK as i32), i32::from(enabled));
-        EnableWindow(GetDlgItem(hwnd, SKIP as i32), 0);
+        EnableWindow(GetDlgItem(hwnd, NEXT as i32), 0);
+        EnableWindow(GetDlgItem(hwnd, PREVIOUS as i32), 0);
         EnableWindow(GetDlgItem(hwnd, REPLACE as i32), 0);
         EnableWindow(GetDlgItem(hwnd, IGNORE_ALL as i32), 0);
         EnableWindow(GetDlgItem(hwnd, ADD_DICTIONARY as i32), 0);
@@ -106,7 +120,7 @@ unsafe fn ready(hwnd: HWND, enabled: bool) {
     }
 }
 
-unsafe fn scan(hwnd: HWND, state: &mut DialogState, cursor: u32) -> Result<(), String> {
+unsafe fn scan(hwnd: HWND, state: &mut DialogState, cursor: u32, direction: Direction) -> Result<(), String> {
     unsafe {
         if state.pending.is_some() { return Ok(()); }
         let parent = data(state.owner);
@@ -116,11 +130,12 @@ unsafe fn scan(hwnd: HWND, state: &mut DialogState, cursor: u32) -> Result<(), S
         let snapshot = read_edit((*parent).edit).map_err(str::to_owned)?;
         let language = field(hwnd, LANGUAGE)?.trim().to_owned();
         if language.is_empty() { return Err("Enter a Windows language tag, such as en-US.".into()); }
-        let ignored = IGNORED.with(|words| words.borrow().get(&tab)
-            .and_then(|languages| languages.get(&language.to_ascii_lowercase())).cloned().unwrap_or_default());
+        let ignored = ignored(&tab, &language);
         state.tab = tab;
         state.snapshot = snapshot.clone();
         state.language = language.clone();
+        state.cursor = cursor;
+        state.direction = direction;
         state.finding = None;
         SendMessageW(GetDlgItem(hwnd, SUGGESTIONS as i32), LB_RESETCONTENT, 0, 0);
         SetWindowTextW(GetDlgItem(hwnd, WORD as i32), wide("").as_ptr());
@@ -131,7 +146,11 @@ unsafe fn scan(hwnd: HWND, state: &mut DialogState, cursor: u32) -> Result<(), S
         let worker = std::thread::Builder::new().name("nr-spellcheck".into()).spawn(move || {
             let result = (|| {
                 let issues = spellcheck::check_with_ignored(&language, &snapshot, &ignored)?;
-                let Some(issue) = issues.into_iter().find(|issue| issue.start.saturating_add(issue.length) > cursor) else { return Ok(WorkerResult::Checked(None)); };
+                let issue = match direction {
+                    Direction::Next => issues.into_iter().find(|issue| issue.start.saturating_add(issue.length) > cursor),
+                    Direction::Previous => issues.into_iter().rev().find(|issue| issue.start < cursor),
+                };
+                let Some(issue) = issue else { return Ok(WorkerResult::Checked(None)); };
                 let units: Vec<u16> = snapshot.encode_utf16().collect();
                 let start = issue.start as usize;
                 let end = start + issue.length as usize;
@@ -201,7 +220,7 @@ unsafe fn change_dictionary(hwnd: HWND, state: &mut DialogState, action: Diction
         match std::thread::Builder::new().name("nr-dictionary".into()).spawn(move || {
             let result = match action { DictionaryAction::Add => spellcheck::add_to_dictionary(&language, &word),
                 DictionaryAction::Remove => spellcheck::remove_from_dictionary(&language, &word) }
-                .map(|()| WorkerResult::DictionaryUpdated { cursor, action });
+                .map(|()| WorkerResult::DictionaryUpdated { cursor, action, word });
             let _ = sender.send(result);
         }) {
             Ok(_) => { state.pending = Some(receiver); Ok(()) }
@@ -234,18 +253,26 @@ unsafe fn receive(hwnd: HWND, state: &mut DialogState) {
         let notice = if matches!(&result, Ok(WorkerResult::DictionaryUpdated { .. })) { None } else { state.dictionary_notice.take() };
         match result {
             Err(error) => status(hwnd, &if let Some(action) = notice { format!("{} {error}", action.confirmation()) } else { error }),
-            Ok(WorkerResult::DictionaryUpdated { cursor, action }) => {
+            Ok(WorkerResult::DictionaryUpdated { cursor, action, word }) => {
+                auto_spelling::dictionary_changed();
+                let parent = data(state.owner);
+                if !parent.is_null() { auto_spelling::forget_word(parent, &word); }
                 if !current { status(hwnd, &format!("{} The tab or language changed; check again.", action.confirmation())); }
                 else {
                     state.dictionary_notice = Some(action);
-                    if let Err(error) = scan(hwnd, state, cursor) {
+                    if let Err(error) = scan(hwnd, state, cursor, Direction::Next) {
                         state.dictionary_notice = None;
                         status(hwnd, &format!("{} {error}", action.confirmation()));
                     }
                 }
             }
             Ok(WorkerResult::Checked(_)) if !current => status(hwnd, &if let Some(action) = notice { format!("{} The tab or language changed; check again.", action.confirmation()) } else { "The tab or language changed. Check again.".into() }),
-            Ok(WorkerResult::Checked(None)) => status(hwnd, &if let Some(action) = notice { format!("{} No more spelling issues from the current position.", action.confirmation()) } else { "No more spelling issues from the current position.".into() }),
+            Ok(WorkerResult::Checked(None)) => {
+                let message = if state.direction == Direction::Previous { "No previous spelling issues from the current position." } else { "No more spelling issues from the current position." };
+                EnableWindow(GetDlgItem(hwnd, PREVIOUS as i32), i32::from(state.direction == Direction::Next && state.cursor > 0));
+                EnableWindow(GetDlgItem(hwnd, NEXT as i32), i32::from(state.direction == Direction::Previous));
+                status(hwnd, &if let Some(action) = notice { format!("{} {message}", action.confirmation()) } else { message.into() });
+            }
             Ok(WorkerResult::Checked(Some(finding))) => {
                 let parent = data(state.owner);
                 SendMessageW((*parent).edit, EM_SETSEL, finding.issue.start as usize, (finding.issue.start + finding.issue.length) as isize);
@@ -257,11 +284,12 @@ unsafe fn receive(hwnd: HWND, state: &mut DialogState) {
                     SendMessageW(list, LB_SETCURSEL, 0, 0);
                     SetWindowTextW(GetDlgItem(hwnd, REPLACEMENT as i32), wide(first).as_ptr());
                 }
-                EnableWindow(GetDlgItem(hwnd, SKIP as i32), 1);
+                EnableWindow(GetDlgItem(hwnd, NEXT as i32), 1);
+                EnableWindow(GetDlgItem(hwnd, PREVIOUS as i32), i32::from(finding.issue.start > 0));
                 EnableWindow(GetDlgItem(hwnd, REPLACE as i32), 1);
                 EnableWindow(GetDlgItem(hwnd, IGNORE_ALL as i32), 1);
                 EnableWindow(GetDlgItem(hwnd, ADD_DICTIONARY as i32), 1);
-                status(hwnd, &if let Some(action) = notice { format!("{} Choose an action for the next word.", action.confirmation()) } else { "Choose a suggestion, replace, skip, or ignore this word.".into() });
+                status(hwnd, &if let Some(action) = notice { format!("{} Choose an action for this word.", action.confirmation()) } else { "Choose a suggestion, replace, navigate, or ignore this word.".into() });
                 state.finding = Some(finding);
             }
         }
@@ -283,7 +311,7 @@ unsafe fn replace(hwnd: HWND, state: &mut DialogState) -> Result<(), String> {
         let parent = data(state.owner);
         replace_verified(state.owner, parent, (start, end), &replacement, &expected, &state.snapshot)?;
         let cursor = u32::try_from(start + replacement.encode_utf16().count()).map_err(|_| "The document is too large.")?;
-        scan(hwnd, state, cursor)
+        scan(hwnd, state, cursor, Direction::Next)
     }
 }
 
@@ -291,7 +319,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     unsafe {
         if msg == WM_CREATE {
             let owner = GetWindow(hwnd, GW_OWNER);
-            let state = Box::new(DialogState { owner, tab: String::new(), snapshot: String::new(), language: String::new(), finding: None, pending: None, dictionary_notice: None });
+            let state = Box::new(DialogState { owner, tab: String::new(), snapshot: String::new(), language: String::new(), finding: None, pending: None, dictionary_notice: None, cursor: 0, direction: Direction::Next });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             let instance = GetModuleHandleW(ptr::null());
             let controls = [
@@ -306,10 +334,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 ("STATIC", "Replace with:", WS_CHILD | WS_VISIBLE, 16, 180, 100, 20, 0),
                 ("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 120, 177, 380, 25, REPLACEMENT),
                 ("STATIC", "Enter a language tag and select Check to review the document.", WS_CHILD | WS_VISIBLE, 16, 214, 484, 32, STATUS),
-                ("BUTTON", "Skip", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 16, 258, 54, 28, SKIP),
-                ("BUTTON", "Ignore all", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 76, 258, 82, 28, IGNORE_ALL),
-                ("BUTTON", "Add to Windows dictionary", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 164, 258, 158, 28, ADD_DICTIONARY),
-                ("BUTTON", "Replace", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 328, 258, 82, 28, REPLACE),
+                ("BUTTON", "Previous", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 16, 258, 70, 28, PREVIOUS),
+                ("BUTTON", "Next", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 90, 258, 54, 28, NEXT),
+                ("BUTTON", "Ignore all", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 148, 258, 70, 28, IGNORE_ALL),
+                ("BUTTON", "Add to dictionary", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 222, 258, 126, 28, ADD_DICTIONARY),
+                ("BUTTON", "Replace", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 352, 258, 60, 28, REPLACE),
                 ("BUTTON", "Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 416, 258, 84, 28, IDCANCEL as usize),
             ];
             for (class, text, style, x, y, width, height, id) in controls {
@@ -362,15 +391,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let id = wparam & 0xffff;
                 let code = (wparam >> 16) & 0xffff;
                 if id == CHECK {
-                    if let Err(error) = scan(hwnd, &mut *state, 0) { status(hwnd, &error); }
-                } else if id == SKIP {
+                    if let Err(error) = scan(hwnd, &mut *state, 0, Direction::Next) { status(hwnd, &error); }
+                } else if id == NEXT || id == PREVIOUS {
                     if !still_current(hwnd, &*state) {
                         (*state).finding = None;
                         ready(hwnd, true);
                         status(hwnd, "The tab or language changed. Check again.");
-                    } else if let Some(finding) = (*state).finding.as_ref() {
-                        let cursor = finding.issue.start + finding.issue.length;
-                        if let Err(error) = scan(hwnd, &mut *state, cursor) { status(hwnd, &error); }
+                    } else {
+                        let direction = if id == NEXT { Direction::Next } else { Direction::Previous };
+                        let cursor = (*state).finding.as_ref().map(|finding| if direction == Direction::Next {
+                            finding.issue.start + finding.issue.length
+                        } else { finding.issue.start }).unwrap_or((*state).cursor);
+                        if let Err(error) = scan(hwnd, &mut *state, cursor, direction) { status(hwnd, &error); }
                     }
                 } else if id == IGNORE_ALL {
                     if !still_current(hwnd, &*state) {
@@ -384,9 +416,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         IGNORED.with(|words| {
                             let mut words = words.borrow_mut();
                             let ignored = words.entry((*state).tab.clone()).or_default().entry(language).or_default();
-                            if !ignored.contains(&word) { ignored.push(word); }
+                            if !ignored.contains(&word) { ignored.push(word.clone()); }
                         });
-                        if let Err(error) = scan(hwnd, &mut *state, cursor) { status(hwnd, &error); }
+                        let parent = data((*state).owner);
+                        if !parent.is_null() { auto_spelling::forget_word(parent, &word); }
+                        if let Err(error) = scan(hwnd, &mut *state, cursor, Direction::Next) { status(hwnd, &error); }
                     }
                 } else if id == ADD_DICTIONARY {
                     if let Err(error) = change_dictionary(hwnd, &mut *state, DictionaryAction::Add) { status(hwnd, &error); }

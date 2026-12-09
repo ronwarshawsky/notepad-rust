@@ -6,6 +6,8 @@ mod markdown_ui;
 mod menu_icons;
 mod format_menu;
 mod spelling_ui;
+mod auto_spelling;
+mod spell_tip;
 mod taskbar;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
@@ -188,6 +190,8 @@ struct WindowData {
     link_dialog: HWND,
     table_dialog: HWND,
     spelling: HWND,
+    auto_spelling: RefCell<auto_spelling::AutoSpelling>,
+    spell_tip: RefCell<spell_tip::SpellTip>,
     print_fields: HWND,
     recent_files: HWND,
     markdown_preview: HWND,
@@ -678,7 +682,7 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
             if let Some(redo) = action {
                 let parent = GetParent(hwnd);
                 return match history_action(parent, state, redo) {
-                    Ok(applied) => isize::from(applied),
+                    Ok(applied) => { if applied { spell_tip::after_history(state); } isize::from(applied) },
                     Err(error) => { alert(parent, &error); 0 }
                 };
             }
@@ -733,6 +737,7 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                     || (matches!(wparam, 0x56 | 0x58) && GetKeyState(VK_CONTROL as i32) < 0)
                     || (wparam == 0x2d && GetKeyState(VK_SHIFT as i32) < 0))));
         if operation { (*state).edit_operation_depth.set((*state).edit_operation_depth.get() + 1); }
+        if operation { spell_tip::cancel(GetParent(hwnd), state); auto_spelling::before_edit(hwnd); }
         let result = if direct_return {
             SendMessageW(hwnd, 2329, 0, 0); // SCI_NEWLINE uses the document's EOL mode.
             0
@@ -750,6 +755,9 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
             }
             if remaining == 0 && !(*state).ime_composing.get() { SendMessageW(hwnd, 2175, 0, 0); } // SCI_EMPTYUNDOBUFFER
+        }
+        if operation && message == WM_CHAR && !(*state).ime_composing.get() {
+            auto_spelling::completed(GetParent(hwnd), state, wparam as u32);
         }
         if !state.is_null() && message == WM_IME_ENDCOMPOSITION {
             (*state).ime_composing.set(false);
@@ -2030,6 +2038,8 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         link_dialog: ptr::null_mut(),
         table_dialog: ptr::null_mut(),
         spelling: ptr::null_mut(),
+        auto_spelling: RefCell::new(auto_spelling::AutoSpelling::new()),
+        spell_tip: RefCell::new(spell_tip::SpellTip::new()),
         print_fields: ptr::null_mut(),
         recent_files: ptr::null_mut(),
         markdown_preview: ptr::null_mut(),
@@ -2266,6 +2276,7 @@ unsafe fn initialize(hwnd: HWND, state: *mut WindowData) -> bool {
             return false;
         }
         if let Err(error) = scintilla_compat::initialize((*state).edit) { alert(hwnd, error); return false; }
+        SendMessageW((*state).edit, 2264, 500, 0); // SCI_SETMOUSEDWELLTIME
         SendMessageW((*state).edit, 2268, usize::from(word_wrap), 0); // SCI_SETWRAPMODE
         SendMessageW((*state).tab_list, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
         if !apply_theme(hwnd, state, (*state).theme) {
@@ -2353,6 +2364,8 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
 
     unsafe {
         (*state).document_stats.set(document_stats(&text));
+        spell_tip::cancel(hwnd, state);
+        auto_spelling::before_render(state);
         let previous_text = read_edit((*state).edit).ok();
         let previous_selection = edit_selection((*state).edit);
         let was_loading = (*state).loading.replace(true);
@@ -2394,6 +2407,7 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
             (*state).history_selection.set(edit_selection((*state).edit));
         }
         (*state).display_safe.set(exact);
+        auto_spelling::after_render(state, exact);
         SendMessageW((*state).edit, EM_SETREADONLY, (!exact) as usize, 0);
         SetWindowTextW(hwnd, wide(&format!("{} - NR", titles[active])).as_ptr());
         (*state).loading.set(was_loading);
@@ -3230,6 +3244,7 @@ unsafe fn close_tab_request(hwnd: HWND, state: *mut WindowData, tab_id: &str) {
         if result.is_ok() {
             HISTORIES.with(|histories| { histories.borrow_mut().remove(tab_id); });
             spelling_ui::forget_tab(tab_id);
+            auto_spelling::forget_displayed(state, tab_id);
             if last { preserve_pinned_searches(hwnd); }
             refresh_all_tab_searches();
         }
@@ -3351,7 +3366,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_ENTERMENULOOP => { (*state).format_menu_active.set(true); format_menu::hide_tip(hwnd, state); }
             WM_EXITMENULOOP => { (*state).format_menu_active.set(false); layout(hwnd, state); }
-            WM_TIMER => { if format_menu::timer(hwnd, state, wparam) { return 0; } }
+            WM_TIMER => { if spell_tip::timer(hwnd, state, wparam) || auto_spelling::timer(hwnd, state, wparam) || format_menu::timer(hwnd, state, wparam) { return 0; } }
             APP_THEME_CHANGED => {
                 let theme = (*state).editor.borrow().theme();
                 if !apply_theme(hwnd, state, theme) {
@@ -3726,6 +3741,17 @@ unsafe extern "system" fn window_proc(
             }
             WM_NOTIFY => {
                 let header = &*(lparam as *const NMHDR);
+                if header.hwndFrom == (*state).edit && header.code == 2016 { // SCN_DWELLSTART
+                    #[repr(C)]
+                    struct ScintillaNotification { header: NMHDR, position: isize }
+                    let notice = &*(lparam as *const ScintillaNotification);
+                    spell_tip::dwell(hwnd, state, notice.position);
+                    return 0;
+                }
+                if header.hwndFrom == (*state).edit && header.code == 2021 { // SCN_CALLTIPCLICK
+                    spell_tip::click(hwnd, state);
+                    return 0;
+                }
                 if header.code == TTN_GETDISPINFOW && header.hwndFrom == SendMessageW((*state).tabs, TCM_GETTOOLTIPS, 0, 0) as HWND {
                     let title = {
                         let editor = (*state).editor.borrow();
