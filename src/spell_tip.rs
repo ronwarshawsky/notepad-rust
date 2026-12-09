@@ -7,19 +7,27 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 
 const TIMER: usize = 0x4e58;
+const MENU_TIMER: usize = 0x4e59;
 const INDICATOR: usize = 8;
 static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+static MENU_BUSY: AtomicBool = AtomicBool::new(false);
 
-struct Word { tab: String, start: usize, marked: usize, text: String, language: String }
-struct Suggestion { word: Word, replacement: String, outside_since: Option<Instant> }
+#[derive(Clone)]
+struct Word { tab: String, start: usize, marked: usize, text: String, language: String, before: Option<(usize, String)>, after: Option<String> }
+#[derive(Clone)]
+struct Candidate { start: usize, source: String, replacement: String }
+struct Suggestion { word: Word, candidate: Candidate, outside_since: Option<Instant> }
+struct MenuRequest { word: Word, point: isize }
 pub(super) struct SpellTip {
     queued: Option<Word>,
-    pending: Option<(Word, Receiver<Result<Vec<String>, String>>)>,
+    pending: Option<(Word, Receiver<Result<Vec<Candidate>, String>>)>,
     shown: Option<Suggestion>,
     last_correction: Option<Word>,
+    menu_queued: Option<MenuRequest>,
+    menu_pending: Option<(MenuRequest, Receiver<Result<Vec<Candidate>, String>>)>,
 }
 impl SpellTip {
-    pub(super) fn new() -> Self { Self { queued: None, pending: None, shown: None, last_correction: None } }
+    pub(super) fn new() -> Self { Self { queued: None, pending: None, shown: None, last_correction: None, menu_queued: None, menu_pending: None } }
 }
 
 unsafe fn word_at(state: *mut WindowData, position: isize) -> Option<Word> {
@@ -39,8 +47,43 @@ unsafe fn word_at(state: *mut WindowData, position: isize) -> Option<Word> {
         let count = GetUserDefaultLocaleName(locale.as_mut_ptr(), locale.len() as i32);
         if count <= 1 { return None; }
         let language = String::from_utf16_lossy(&locale[..count as usize - 1]);
-        Some(Word { tab, start, marked: position, text, language })
+        let length = SendMessageW(edit, 2006, 0, 0).max(0) as usize;
+        let before = if start > 1 && SendMessageW(edit, 2007, start - 1, 0) == b' ' as isize {
+            let begin = SendMessageW(edit, 2266, start - 1, 1).max(0) as usize;
+            auto_spelling::text_at(edit, begin, start - 1).map(|word| (begin, word))
+        } else { None };
+        let after = if end + 1 < length && SendMessageW(edit, 2007, end, 0) == b' ' as isize {
+            let finish = SendMessageW(edit, 2267, end + 1, 1).max(0) as usize;
+            auto_spelling::text_at(edit, end + 1, finish)
+        } else { None };
+        Some(Word { tab, start, marked: position, text, language, before, after })
     }
+}
+
+fn candidates(word: &Word) -> Result<Vec<Candidate>, String> {
+    let mut results = Vec::new();
+    let mut join = |start: usize, left: &str, right: &str| {
+        if left.chars().count() < 2 || right.chars().count() < 2
+            || !left.chars().all(char::is_alphabetic) || !right.chars().all(char::is_alphabetic) { return; }
+        let replacement = format!("{left}{right}");
+        if replacement.chars().count() > 128 || left.len() + right.len() + 1 > 256 { return; }
+        if spellcheck::check(&word.language, &replacement).is_ok_and(|issues| issues.is_empty()) {
+            results.push(Candidate { start, source: format!("{left} {right}"), replacement });
+        }
+    };
+    if let Some((start, before)) = &word.before { join(*start, before, &word.text); }
+    if let Some(after) = &word.after { join(word.start, &word.text, after); }
+    let ordinary = match spellcheck::suggestions(&word.language, &word.text) {
+        Ok(suggestions) => suggestions,
+        Err(_) if !results.is_empty() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    for replacement in ordinary {
+        if replacement.is_empty() || replacement.chars().count() > 128 || replacement.chars().any(char::is_control)
+            || results.iter().any(|candidate| candidate.replacement == replacement) { continue; }
+        results.push(Candidate { start: word.start, source: word.text.clone(), replacement });
+    }
+    Ok(results)
 }
 
 unsafe fn current(state: *mut WindowData, word: &Word) -> bool {
@@ -82,7 +125,10 @@ pub(super) unsafe fn cancel(owner: HWND, state: *mut WindowData) {
         tip.queued = None;
         tip.pending = None;
         tip.shown = None;
+        tip.menu_queued = None;
+        tip.menu_pending = None;
         KillTimer(owner, TIMER);
+        KillTimer(owner, MENU_TIMER);
         SendMessageW((*state).edit, 2201, 0, 0); // SCI_CALLTIPCANCEL
     }
 }
@@ -99,7 +145,71 @@ pub(super) unsafe fn dwell(owner: HWND, state: *mut WindowData, position: isize)
     }
 }
 
+/// Request the normal editor menu with spelling choices added above its commands.
+pub(super) unsafe fn request_context(edit: HWND, state: *mut WindowData, point: isize) -> bool {
+    unsafe {
+        let position = if point == -1 { SendMessageW(edit, 2008, 0, 0) } else {
+            let mut local = windows_sys::Win32::Foundation::POINT {
+                x: (point as u16 as i16) as i32,
+                y: ((point >> 16) as u16 as i16) as i32,
+            };
+            if ScreenToClient(edit, &mut local) == 0 { return false; }
+            SendMessageW(edit, 2023, local.x as usize, local.y as isize)
+        };
+        let Some(word) = word_at(state, position) else { return false; };
+        let owner = GetParent(edit);
+        cancel(owner, state);
+        let mut tip = (*state).spell_tip.borrow_mut();
+        tip.menu_queued = Some(MenuRequest { word, point });
+        if SetTimer(owner, MENU_TIMER, 50, None) == 0 { tip.menu_queued = None; return false; }
+        true
+    }
+}
+
+unsafe fn menu_timer(owner: HWND, state: *mut WindowData) {
+    unsafe {
+        let mut finished = None;
+        {
+            let mut tip = (*state).spell_tip.borrow_mut();
+            if let Some((request, receiver)) = tip.menu_pending.take() {
+                match receiver.try_recv() {
+                    Err(TryRecvError::Empty) => tip.menu_pending = Some((request, receiver)),
+                    Ok(result) => finished = Some((request, result.unwrap_or_default())),
+                    Err(TryRecvError::Disconnected) => finished = Some((request, Vec::new())),
+                }
+            }
+            if finished.is_none() && tip.menu_pending.is_none() && tip.menu_queued.is_some()
+                && MENU_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                let request = tip.menu_queued.take().unwrap();
+                let work = request.word.clone();
+                let (sender, receiver) = mpsc::channel();
+                if std::thread::Builder::new().name("nr-spelling-menu".into()).spawn(move || {
+                    struct BusyGuard;
+                    impl Drop for BusyGuard { fn drop(&mut self) { MENU_BUSY.store(false, Ordering::Release); } }
+                    let _guard = BusyGuard;
+                    let _ = sender.send(candidates(&work));
+                }).is_ok() { tip.menu_pending = Some((request, receiver)); }
+                else { MENU_BUSY.store(false, Ordering::Release); finished = Some((request, Vec::new())); }
+            }
+            if tip.menu_pending.is_none() && tip.menu_queued.is_none() { KillTimer(owner, MENU_TIMER); }
+        }
+        if let Some((request, mut candidates)) = finished {
+            if !current(state, &request.word) || GetForegroundWindow() != owner { return; }
+            let edit = (*state).edit;
+            candidates.retain(|candidate| auto_spelling::text_at(edit, candidate.start, candidate.start + candidate.source.len()).as_deref() == Some(candidate.source.as_str()));
+            let labels: Vec<String> = candidates.iter().map(|candidate| candidate.replacement.clone()).collect();
+            let selected = show_editor_context_menu(edit, state, request.point, Some(&labels));
+            if IsWindow(owner) != 0 && data(owner) == state {
+                if let Some(candidate) = selected.and_then(|index| candidates.get(index)).cloned() {
+                    apply(owner, state, request.word, candidate);
+                }
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn timer(owner: HWND, state: *mut WindowData, id: usize) -> bool {
+    if id == MENU_TIMER { unsafe { menu_timer(owner, state); } return true; }
     if id != TIMER { return false; }
     unsafe {
         let mut tip = (*state).spell_tip.borrow_mut();
@@ -108,10 +218,12 @@ pub(super) unsafe fn timer(owner: HWND, state: *mut WindowData, id: usize) -> bo
             match receiver.try_recv() {
                 Err(TryRecvError::Empty) => tip.pending = Some((word, receiver)),
                 Ok(Ok(suggestions)) if current(state, &word) && pointer_over_word(edit, &word) => {
-                    if let Some(replacement) = suggestions.into_iter().find(|s| !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)) {
-                        if let Ok(label) = std::ffi::CString::new(format!("Click to replace with: {replacement}")) {
+                    if let Some(candidate) = suggestions.into_iter().find(|candidate| {
+                        auto_spelling::text_at(edit, candidate.start, candidate.start + candidate.source.len()).as_deref() == Some(candidate.source.as_str())
+                    }) {
+                        if let Ok(label) = std::ffi::CString::new(format!("Click to replace with: {}", candidate.replacement)) {
                             SendMessageW(edit, 2200, word.start, label.as_ptr() as isize); // SCI_CALLTIPSHOW
-                            tip.shown = Some(Suggestion { word, replacement, outside_since: None });
+                            tip.shown = Some(Suggestion { word, candidate, outside_since: None });
                         }
                     }
                 }
@@ -132,14 +244,13 @@ pub(super) unsafe fn timer(owner: HWND, state: *mut WindowData, id: usize) -> bo
             && WORKER_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
             let word = tip.queued.take().unwrap();
             if current(state, &word) && pointer_over_word(edit, &word) {
-                let text = word.text.clone();
-                let language = word.language.clone();
+                let work = word.clone();
                 let (sender, receiver) = mpsc::channel();
                 if std::thread::Builder::new().name("nr-spelling-tip".into()).spawn(move || {
                     struct BusyGuard;
                     impl Drop for BusyGuard { fn drop(&mut self) { WORKER_BUSY.store(false, Ordering::Release); } }
                     let _guard = BusyGuard;
-                    let _ = sender.send(spellcheck::suggestions(&language, &text));
+                    let _ = sender.send(candidates(&work));
                 }).is_ok() { tip.pending = Some((word, receiver)); }
                 else { WORKER_BUSY.store(false, Ordering::Release); }
             } else { WORKER_BUSY.store(false, Ordering::Release); }
@@ -156,18 +267,26 @@ pub(super) unsafe fn click(owner: HWND, state: *mut WindowData) {
         KillTimer(owner, TIMER);
         let Some(shown) = shown else { return; };
         if !current(state, &shown.word) { return; }
+        apply(owner, state, shown.word, shown.candidate);
+    }
+}
+
+unsafe fn apply(owner: HWND, state: *mut WindowData, word: Word, candidate: Candidate) {
+    unsafe {
+        if !current(state, &word) { return; }
         let edit = (*state).edit;
-        let Some(start) = scintilla_offsets::utf16_from_byte(edit, shown.word.start) else { return; };
-        let Some(end) = scintilla_offsets::utf16_from_byte(edit, shown.word.start + shown.word.text.len()) else { return; };
+        let end_byte = candidate.start + candidate.source.len();
+        if auto_spelling::text_at(edit, candidate.start, end_byte).as_deref() != Some(candidate.source.as_str()) { return; }
+        let Some(start) = scintilla_offsets::utf16_from_byte(edit, candidate.start) else { return; };
+        let Some(end) = scintilla_offsets::utf16_from_byte(edit, end_byte) else { return; };
         let Ok(original) = read_edit(edit) else { return; };
         let mut expected = original.clone();
-        let end_byte = shown.word.start + shown.word.text.len();
-        if !expected.is_char_boundary(shown.word.start) || !expected.is_char_boundary(end_byte) || end_byte > expected.len() { return; }
-        expected.replace_range(shown.word.start..end_byte, &shown.replacement);
-        match replace_verified(owner, state, (start as usize, end as usize), &shown.replacement, &expected, &original) {
+        if !expected.is_char_boundary(candidate.start) || !expected.is_char_boundary(end_byte) || end_byte > expected.len() { return; }
+        expected.replace_range(candidate.start..end_byte, &candidate.replacement);
+        match replace_verified(owner, state, (start as usize, end as usize), &candidate.replacement, &expected, &original) {
             Ok(()) => {
-                auto_spelling::clear_range(edit, shown.word.start, shown.word.start + shown.replacement.len());
-                (*state).spell_tip.borrow_mut().last_correction = Some(shown.word);
+                auto_spelling::clear_range(edit, candidate.start, candidate.start + candidate.replacement.len());
+                (*state).spell_tip.borrow_mut().last_correction = Some(word);
             }
             Err(error) => alert(owner, &error),
         }
@@ -190,5 +309,26 @@ pub(super) unsafe fn after_history(state: *mut WindowData) {
         SendMessageW(edit, 2500, INDICATOR, 0);
         SendMessageW(edit, 2504, word.start, word.text.len() as isize);
         SendMessageW(edit, 2500, previous as usize, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ntest::timeout(30000)]
+    fn recognized_join_is_offered_from_either_fragment() {
+        let word = Word { tab: "test".into(), start: 2, marked: 2, text: "founda".into(), language: "en-US".into(),
+            before: None, after: Some("tion".into()) };
+        let choices = candidates(&word).unwrap();
+        assert!(choices.iter().any(|choice| choice.source == "founda tion" && choice.replacement == "foundation"));
+        assert!(choices.iter().any(|choice| choice.source == "founda" && choice.replacement == "found"));
+        let word = Word { tab: "test".into(), start: 9, marked: 9, text: "tion".into(), language: "en-US".into(),
+            before: Some((2, "founda".into())), after: None };
+        assert!(candidates(&word).unwrap().iter().any(|choice| choice.start == 2 && choice.source == "founda tion" && choice.replacement == "foundation"));
+        let word = Word { tab: "test".into(), start: 0, marked: 0, text: "quuxz".into(), language: "en-US".into(),
+            before: None, after: Some("tion".into()) };
+        assert!(!candidates(&word).unwrap().iter().any(|choice| choice.replacement == "quuxztion"));
     }
 }

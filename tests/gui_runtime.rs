@@ -3669,6 +3669,88 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
+    use windows::{core::Interface, Win32::{Foundation::HWND as AutomationHwnd,
+        System::{Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED}, Variant::VARIANT},
+        UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}}};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"), "this test moves the background desktop pointer");
+    let mut session_id = 0;
+    unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
+    assert_ne!(session_id, 1, "refusing to inject input on the user's desktop");
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-context.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, "🦀 --".into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    for ch in "founda tion ".chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(edit, 2507, 8, 7) == 0 {
+        assert!(Instant::now() < deadline, "the test word was not underlined");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let x = send(edit, 2164, 0, 7) as i32 + 5;
+    let y = send(edit, 2165, 0, 7) as i32 + 6;
+    let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+    unsafe {
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    }
+    let popup = loop {
+        if let Some(window) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "#32768"
+        }) { break window; }
+        assert!(Instant::now() < deadline, "spelling context menu did not appear");
+        thread::sleep(Duration::from_millis(25));
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(AutomationHwnd(popup), (-4i32) as u32, &IAccessible::IID, &mut raw).unwrap();
+        let accessible = IAccessible::from_raw(raw);
+        let count = accessible.accChildCount().unwrap();
+        let names: Vec<String> = (1..=count).filter_map(|index| accessible.get_accName(&VARIANT::from(index)).ok().map(|name| name.to_string())).collect();
+        assert!(names.iter().any(|name| name == "foundation"), "missing joined-word suggestion: {names:?}");
+        assert!(names.iter().any(|name| name == "found"), "missing Windows provider suggestion: {names:?}");
+        assert!(names.iter().any(|name| name.contains("Undo")), "the usual editing commands must remain available: {names:?}");
+        let index = names.iter().position(|name| name == "foundation").unwrap() as i32 + 1;
+        accessible.accDoDefaultAction(&VARIANT::from(index)).unwrap();
+        drop(accessible);
+        CoUninitialize();
+    }
+    let read = || {
+        let len = send(edit, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let count = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    while read() != "🦀 --foundation " {
+        assert!(Instant::now() < deadline, "the selected correction was not applied: {:?}", read());
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
+    assert_eq!(read(), "🦀 --founda tion ");
+    assert_ne!(send(edit, 2507, 8, 7), 0, "undo should restore the original spelling marker");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn spelling_dialog_navigates_next_and_previous_across_document_boundaries() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();

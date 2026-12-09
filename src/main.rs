@@ -637,6 +637,9 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
         let state = reference as *mut WindowData;
         let mut direct_return = false;
         if !state.is_null() {
+            if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL) {
+                spell_tip::cancel(GetParent(hwnd), state);
+            }
             if message == WM_IME_STARTCOMPOSITION { (*state).ime_composing.set(true); }
             if message == WM_KEYDOWN && wparam == 0x0d { (*state).return_key_down.set(true); }
             if message == WM_CHAR {
@@ -669,7 +672,7 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
         }
         if !state.is_null() && !(*state).loading.get() && !(*state).history_replaying.get() {
             if message == WM_CONTEXTMENU {
-                show_editor_context_menu(hwnd, state, lparam);
+                if !spell_tip::request_context(hwnd, state, lparam) { show_editor_context_menu(hwnd, state, lparam, None); }
                 return 0;
             }
             if message == EM_CANUNDO {
@@ -790,11 +793,11 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
     }
 }
 
-unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: LPARAM) {
+unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: LPARAM, suggestions: Option<&[String]>) -> Option<usize> {
     unsafe {
         let parent = GetParent(edit);
         let menu = CreatePopupMenu();
-        if menu.is_null() { alert(parent, "Could not open the editor menu."); return; }
+        if menu.is_null() { alert(parent, "Could not open the editor menu."); return None; }
         let (can_undo, can_redo) = active_tab_id(state).map(|id| HISTORIES.with(|histories| {
             histories.borrow().get(&id).map(|history| (history.can_undo(), history.can_redo())).unwrap_or((false, false))
         })).unwrap_or((false, false));
@@ -807,13 +810,26 @@ unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: L
             AppendMenuW(menu, MF_STRING | if requires_selection && selection.0 == selection.1 { MF_GRAYED } else { 0 }, command, wide(label).as_ptr());
         }
         if let Err(error) = menu_icons::apply_popup(menu) { alert(parent, error); }
+        const SUGGESTION_BASE: usize = 60000;
+        if let Some(suggestions) = suggestions {
+            InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, ptr::null());
+            if suggestions.is_empty() {
+                InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_GRAYED, 0, wide("No spelling suggestions").as_ptr());
+            } else {
+                for (index, suggestion) in suggestions.iter().enumerate().rev() {
+                    InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, SUGGESTION_BASE + index, wide(&suggestion.replace('&', "&&")).as_ptr());
+                }
+            }
+        }
         let mut point = windows_sys::Win32::Foundation::POINT { x: (lparam as u16 as i16) as i32, y: ((lparam >> 16) as u16 as i16) as i32 };
         if lparam == -1 {
             if GetCaretPos(&mut point) == 0 || ClientToScreen(edit, &mut point) == 0 { GetCursorPos(&mut point); }
         }
         let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, parent, ptr::null());
         DestroyMenu(menu);
-        if command != 0 { SendMessageW(parent, WM_COMMAND, command as usize, 0); }
+        if command as usize >= SUGGESTION_BASE { return Some(command as usize - SUGGESTION_BASE); }
+        if command != 0 && IsWindow(parent) != 0 { SendMessageW(parent, WM_COMMAND, command as usize, 0); }
+        None
     }
 }
 
