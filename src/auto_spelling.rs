@@ -10,7 +10,7 @@ const TIMER: usize = 0x4e57;
 const INDICATOR: usize = 8;
 const MAX_WORD_BYTES: usize = 256;
 const MAX_PENDING: usize = 64;
-static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+pub(super) static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 static DICTIONARY_VERSION: AtomicU64 = AtomicU64::new(0);
 
 struct Word { tab: String, start: usize, text: String, language: String }
@@ -66,6 +66,7 @@ pub(super) unsafe fn forget_word(state: *mut WindowData, word: &str) {
 }
 
 pub(super) fn dictionary_changed() { DICTIONARY_VERSION.fetch_add(1, Ordering::AcqRel); }
+pub(super) fn dictionary_version() -> u64 { DICTIONARY_VERSION.load(Ordering::Acquire) }
 pub(super) fn forget_tab(tab: &str) { MARKS.with(|marks| { marks.borrow_mut().remove(tab); }); }
 pub(super) unsafe fn forget_displayed(state: *mut WindowData, tab: &str) {
     unsafe {

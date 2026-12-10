@@ -8,6 +8,7 @@ mod format_menu;
 mod spelling_ui;
 mod auto_spelling;
 mod spell_tip;
+mod visible_spelling;
 mod taskbar;
 use rust_notepad::{
     datetime, document_search, editor::Editor, font::EditorFont, history::History,
@@ -192,6 +193,7 @@ struct WindowData {
     spelling: HWND,
     auto_spelling: RefCell<auto_spelling::AutoSpelling>,
     spell_tip: RefCell<spell_tip::SpellTip>,
+    visible_spelling: RefCell<visible_spelling::VisibleSpelling>,
     print_fields: HWND,
     recent_files: HWND,
     markdown_preview: HWND,
@@ -739,6 +741,10 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 || (message == WM_KEYDOWN && (matches!(wparam, 0x08 | 0x0d | 0x2e)
                     || (matches!(wparam, 0x56 | 0x58) && GetKeyState(VK_CONTROL as i32) < 0)
                     || (wparam == 0x2d && GetKeyState(VK_SHIFT as i32) < 0))));
+        let paste = operation && (*state).edit_operation_depth.get() == 0 && (message == WM_PASTE
+            || (message == WM_KEYDOWN && ((wparam == 0x56 && GetKeyState(VK_CONTROL as i32) < 0)
+                || (wparam == 0x2d && GetKeyState(VK_SHIFT as i32) < 0))));
+        let paste_before = if paste { Some((SendMessageW(hwnd, 2143, 0, 0), SendMessageW(hwnd, 2145, 0, 0), SendMessageW(hwnd, 2006, 0, 0))) } else { None };
         if operation { (*state).edit_operation_depth.set((*state).edit_operation_depth.get() + 1); }
         if operation { spell_tip::cancel(GetParent(hwnd), state); auto_spelling::before_edit(hwnd); }
         let result = if direct_return {
@@ -758,6 +764,23 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
             }
             if remaining == 0 && !(*state).ime_composing.get() { SendMessageW(hwnd, 2175, 0, 0); } // SCI_EMPTYUNDOBUFFER
+            if remaining == 0 {
+                if let Some((start, end, length)) = paste_before {
+                    let after = SendMessageW(hwnd, 2006, 0, 0);
+                    if start >= 0 && end >= start && length >= end && after >= length - (end - start) {
+                        let inserted = after - (length - (end - start));
+                        if inserted > 0 {
+                            let mut begin = start as usize;
+                            let mut finish = (start + inserted) as usize;
+                            let word_start = SendMessageW(hwnd, 2266, begin, 1).max(0) as usize;
+                            let word_end = SendMessageW(hwnd, 2267, finish, 1).max(0) as usize;
+                            if begin.saturating_sub(word_start) <= 256 { begin = word_start; }
+                            if word_end.saturating_sub(finish) <= 256 { finish = word_end; }
+                            visible_spelling::pasted(GetParent(hwnd), state, begin, finish);
+                        }
+                    }
+                }
+            }
         }
         if operation && message == WM_CHAR && !(*state).ime_composing.get() {
             auto_spelling::completed(GetParent(hwnd), state, wparam as u32);
@@ -768,6 +791,10 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
                 PostMessageW(GetParent(hwnd), APP_SAVE_EDIT, 0, 0);
             }
             SendMessageW(hwnd, 2175, 0, 0);
+        }
+        if !state.is_null() && !(*state).loading.get() && (matches!(message, WM_SETFOCUS | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_VSCROLL | WM_HSCROLL | WM_SIZE)
+            || (message == WM_KEYUP && (0x21..=0x28).contains(&wparam))) {
+            visible_spelling::schedule(GetParent(hwnd), state);
         }
         let update = matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL |
             WM_RBUTTONUP | WM_SETFOCUS | WM_SETTEXT | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_UNDO | EM_SETSEL)
@@ -2056,6 +2083,7 @@ unsafe fn create_window_with_activation(editor: SharedEditor, id: String, activa
         spelling: ptr::null_mut(),
         auto_spelling: RefCell::new(auto_spelling::AutoSpelling::new()),
         spell_tip: RefCell::new(spell_tip::SpellTip::new()),
+        visible_spelling: RefCell::new(visible_spelling::VisibleSpelling::new()),
         print_fields: ptr::null_mut(),
         recent_files: ptr::null_mut(),
         markdown_preview: ptr::null_mut(),
@@ -2427,6 +2455,7 @@ unsafe fn render(hwnd: HWND, state: *mut WindowData) {
         SendMessageW((*state).edit, EM_SETREADONLY, (!exact) as usize, 0);
         SetWindowTextW(hwnd, wide(&format!("{} - NR", titles[active])).as_ptr());
         (*state).loading.set(was_loading);
+        if exact && !was_loading { visible_spelling::schedule(hwnd, state); }
         if exact && previous_text.as_deref() != Some(text.as_str()) {
             windows_sys::Win32::UI::Accessibility::NotifyWinEvent(0x800e, (*state).edit, -4, 0);
         }
@@ -3370,7 +3399,7 @@ unsafe extern "system" fn window_proc(
             WM_NCLBUTTONDOWN => { format_menu::hide_tip(hwnd, state); let blank = format_menu::blank_hit(hwnd, state); (*state).format_ignore_release.set(blank); if blank { return 0; } }
             WM_NCLBUTTONUP => { if (*state).format_ignore_release.replace(false) { return 0; } }
             WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => { format_menu::hide_tip(hwnd, state); }
-            WM_ACTIVATE => { if taskbar::activate(hwnd) { queue_taskbar_sync(); } }
+            WM_ACTIVATE => { if taskbar::activate(hwnd) { queue_taskbar_sync(); } visible_spelling::schedule(hwnd, state); }
             WM_ACTIVATEAPP if wparam == 0 => { format_menu::hide_tip(hwnd, state); }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 if menu_icons::refresh_colors() {
@@ -3382,7 +3411,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_ENTERMENULOOP => { (*state).format_menu_active.set(true); format_menu::hide_tip(hwnd, state); }
             WM_EXITMENULOOP => { (*state).format_menu_active.set(false); layout(hwnd, state); }
-            WM_TIMER => { if spell_tip::timer(hwnd, state, wparam) || auto_spelling::timer(hwnd, state, wparam) || format_menu::timer(hwnd, state, wparam) { return 0; } }
+            WM_TIMER => { if visible_spelling::timer(hwnd, state, wparam) || spell_tip::timer(hwnd, state, wparam) || auto_spelling::timer(hwnd, state, wparam) || format_menu::timer(hwnd, state, wparam) { return 0; } }
             APP_THEME_CHANGED => {
                 let theme = (*state).editor.borrow().theme();
                 if !apply_theme(hwnd, state, theme) {

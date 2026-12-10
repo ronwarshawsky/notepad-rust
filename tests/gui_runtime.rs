@@ -3528,6 +3528,7 @@ fn completed_words_are_underlined_without_changing_text_or_undo() {
     let session = dir.path().join("spelling-typing.sqlite");
     {
         let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
         let window = editor.new_window().unwrap();
         let id = window.id.clone(); let first = window.tabs[0].id.clone();
         let other = editor.add_tab(&id).unwrap().id.clone();
@@ -3614,6 +3615,145 @@ fn completed_words_are_underlined_without_changing_text_or_undo() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn restored_visible_text_is_checked_when_its_tab_is_active_and_scrolled() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"));
+    let mut session_id = 0;
+    unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
+    assert_ne!(session_id, 1, "refusing to inject input on the user's desktop");
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("visible-spelling.sqlite");
+    let first = format!("🦀 arethe twocomplementary\n{}spelinggg\n", "ordinary text\n".repeat(100));
+    let bottom = first.find("spelinggg").unwrap();
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, first.clone(), 0, 0).unwrap();
+        let other = editor.add_tab(&id).unwrap().id.clone();
+        editor.edit(&id, &other, "senderx and text".into(), 0, 0).unwrap();
+        editor.select_tab(&id, &tab).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let edit = unsafe { GetDlgItem(hwnd, 201) };
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 20, y: 8 };
+    thread::sleep(Duration::from_secs(1)); // Allow session restoration to finish before activating the editor.
+    unsafe {
+        assert_ne!(SetForegroundWindow(hwnd), 0, "could not activate the test window");
+        assert_ne!(ClientToScreen(edit, &mut point), 0); assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait_mark = |position: usize| {
+        while send(edit, 2507, 8, position as isize) == 0 {
+            assert!(Instant::now() < deadline, "expected a spelling underline at byte {position}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_mark(first.find("arethe").unwrap());
+    wait_mark(first.find("twocomplementary").unwrap());
+    assert_eq!(send(edit, 2507, 8, bottom as isize), 0, "offscreen text should not be scanned on activation");
+    let tabs = unsafe { GetDlgItem(hwnd, 202) };
+    let read = || {
+        let len = send(edit, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let count = send(edit, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    let select = |x: isize, expected: &str| {
+        let point = (12isize << 16) | x;
+        unsafe { assert_ne!(PostMessageW(tabs, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(tabs, WM_LBUTTONUP, 0, point), 0); }
+        while read() != expected {
+            assert!(Instant::now() < deadline, "tab did not become active");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    select(300, "senderx and text");
+    wait_mark(0);
+    select(80, &first);
+    wait_mark(first.find("arethe").unwrap());
+    send(edit, 2168, 0, 100); // SCI_LINESCROLL: move to the bottom of the test document.
+    send(edit, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, 0);
+    wait_mark(bottom);
+    assert_eq!(read(), first, "background checking must not change document text");
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn ctrl_v_checks_pasted_text_in_bounded_background_batches() {
+    use windows_sys::Win32::System::{DataExchange::{CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData},
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE}};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, mouse_event, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"));
+    let mut session_id = 0;
+    unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
+    assert_ne!(session_id, 1, "refusing to modify the user's desktop clipboard");
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("paste-spelling.sqlite");
+    { let mut editor = Editor::open(&session).unwrap(); editor.set_resident_enabled(false).unwrap(); editor.new_window().unwrap(); }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 20, y: 8 };
+    unsafe {
+        assert_ne!(ClientToScreen(edit, &mut point), 0); assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    let payload = format!("arethe {} twocomplementary ", "correct ".repeat(2200));
+    let data = wide(&payload);
+    unsafe {
+        assert_ne!(OpenClipboard(edit), 0, "background clipboard is unavailable");
+        if CountClipboardFormats() != 0 { CloseClipboard(); panic!("background clipboard is not empty; refusing to overwrite it"); }
+        assert_ne!(EmptyClipboard(), 0);
+        let memory = GlobalAlloc(GMEM_MOVEABLE, data.len() * std::mem::size_of::<u16>());
+        assert!(!memory.is_null());
+        let pointer = GlobalLock(memory) as *mut u16;
+        assert!(!pointer.is_null());
+        std::ptr::copy_nonoverlapping(data.as_ptr(), pointer, data.len());
+        GlobalUnlock(memory);
+        assert!(!SetClipboardData(13, memory).is_null(), "could not set background CF_UNICODETEXT");
+        CloseClipboard();
+    }
+    struct ClipboardGuard(u32);
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) { unsafe {
+            if GetClipboardSequenceNumber() == self.0 && OpenClipboard(std::ptr::null_mut()) != 0 {
+                EmptyClipboard(); CloseClipboard();
+            }
+        } }
+    }
+    let _clipboard = ClipboardGuard(unsafe { GetClipboardSequenceNumber() });
+    unsafe {
+        keybd_event(0x11, 0, 0, 0); keybd_event(b'V', 0, 0, 0);
+        keybd_event(b'V', 0, KEYEVENTF_KEYUP, 0); keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let end_word = payload.find("twocomplementary").unwrap();
+    while send(edit, WM_GETTEXTLENGTH, 0, 0) as usize != payload.encode_utf16().count() {
+        assert!(Instant::now() < deadline, "Ctrl+V did not paste the expected text");
+        thread::sleep(Duration::from_millis(25));
+    }
+    while send(edit, 2507, 8, 0) == 0 || send(edit, 2507, 8, end_word as isize) == 0 {
+        assert!(Instant::now() < deadline, "pasted errors were not underlined in both the offscreen and visible batches");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(send(edit, EM_UNDO, 0, 0), 0, "paste remains undoable");
+    assert_eq!(send(edit, WM_GETTEXTLENGTH, 0, 0), 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"), "this test moves the background desktop pointer");
@@ -3623,6 +3763,7 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     let session = dir.path().join("spelling-tip.sqlite");
     {
         let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
         let window = editor.new_window().unwrap();
         let id = window.id.clone(); let tab = window.tabs[0].id.clone();
         editor.edit(&id, &tab, "🦀 ".into(), 0, 0).unwrap();
@@ -3690,6 +3831,7 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     let session = dir.path().join("spelling-context.sqlite");
     {
         let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
         let window = editor.new_window().unwrap();
         let id = window.id.clone(); let tab = window.tabs[0].id.clone();
         editor.edit(&id, &tab, "🦀 --".into(), 0, 0).unwrap();
@@ -3763,6 +3905,7 @@ fn spelling_dialog_navigates_next_and_previous_across_document_boundaries() {
     let session = dir.path().join("spelling-navigation.sqlite");
     {
         let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
         let window = editor.new_window().unwrap();
         let id = window.id.clone(); let tab = window.tabs[0].id.clone();
         editor.edit(&id, &tab, "senderx and spelinggg".into(), 0, 0).unwrap();
