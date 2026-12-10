@@ -159,7 +159,11 @@ pub(super) unsafe fn timer(owner: HWND, state: *mut WindowData, id: usize) -> bo
                         SendMessageW(edit, 2080, INDICATOR, 1);
                         SendMessageW(edit, 2082, INDICATOR, 0x000000dd);
                         SendMessageW(edit, 2500, INDICATOR, 0);
-                        for (start, end) in marks { SendMessageW(edit, 2504, start, (end - start) as isize); }
+                        for (start, end) in marks {
+                            if !auto_spelling::technical_at(edit, start, end) {
+                                SendMessageW(edit, 2504, start, (end - start) as isize);
+                            }
+                        }
                         SendMessageW(edit, 2500, previous as usize, 0);
                     }
                 }

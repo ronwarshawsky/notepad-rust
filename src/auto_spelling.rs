@@ -33,6 +33,31 @@ pub(super) unsafe fn text_at(edit: HWND, start: usize, end: usize) -> Option<Str
     String::from_utf8(bytes).ok()
 }
 
+/// Inspect only a bounded neighborhood around a spelling result.
+pub(super) unsafe fn technical_at(edit: HWND, start: usize, end: usize) -> bool {
+    unsafe {
+        let length = SendMessageW(edit, 2006, 0, 0).max(0) as usize;
+        if start >= end || end > length { return false; }
+        let mut left = start.saturating_sub(1024);
+        let mut right = end.saturating_add(1024).min(length);
+        while left < start && SendMessageW(edit, 2007, left, 0) & 0xc0 == 0x80 { left += 1; }
+        while right < length && SendMessageW(edit, 2007, right, 0) & 0xc0 == 0x80 { right += 1; }
+        let pointer = SendMessageW(edit, 2643, left, (right - left) as isize) as *const u8;
+        if pointer.is_null() { return false; }
+        let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(pointer, right - left)) else { return false; };
+        let relative_start = start - left;
+        let relative_end = end - left;
+        let Some(prefix) = text.get(..relative_start) else { return false; };
+        let Some(suffix) = text.get(relative_end..) else { return false; };
+        let begin = prefix.rfind(char::is_whitespace).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+        let finish = suffix.find(char::is_whitespace).map_or(text.len(), |i| relative_end + i);
+        if (begin == 0 && left != 0) || (finish == text.len() && right != length) { return false; }
+        rust_notepad::spell_context::technical_token(&text[begin..finish])
+            || ((left == 0 || prefix.contains(['\r', '\n']))
+                && rust_notepad::spell_context::quoted_path_contains(text, relative_start, relative_end))
+    }
+}
+
 pub(super) unsafe fn clear_range(edit: HWND, start: usize, end: usize) {
     if end <= start { return; }
     unsafe {
@@ -40,6 +65,23 @@ pub(super) unsafe fn clear_range(edit: HWND, start: usize, end: usize) {
         SendMessageW(edit, 2500, INDICATOR, 0);
         SendMessageW(edit, 2505, start, (end - start) as isize);
         SendMessageW(edit, 2500, previous as usize, 0);
+    }
+}
+
+unsafe fn clear_technical_near(edit: HWND, caret: usize) {
+    unsafe {
+        let length = SendMessageW(edit, 2006, 0, 0).max(0) as usize;
+        let mut position = caret.saturating_sub(1024);
+        let limit = caret.saturating_add(1024).min(length);
+        while position < limit {
+            let marked = SendMessageW(edit, 2507, INDICATOR, position as isize) != 0;
+            let end = SendMessageW(edit, 2509, INDICATOR, position as isize).max(0) as usize;
+            if end <= position { break; }
+            if marked && technical_at(edit, position, end.min(length)) {
+                clear_range(edit, position, end.min(length));
+            }
+            position = end;
+        }
     }
 }
 
@@ -152,6 +194,7 @@ pub(super) unsafe fn completed(owner: HWND, state: *mut WindowData, character: u
         let edit = (*state).edit;
         let caret = SendMessageW(edit, 2008, 0, 0);
         if caret <= 0 { return; }
+        if matches!(ch, '_' | '/' | '\\' | '"') { clear_technical_near(edit, caret as usize); }
         let mut end = SendMessageW(edit, 2417, caret as usize, 0).max(0) as usize; // SCI_POSITIONBEFORE
         if ch == '\r' && end > 0 && SendMessageW(edit, 2007, end, 0) == b'\n' as isize {
             end = SendMessageW(edit, 2417, end, 0).max(0) as usize;
@@ -187,6 +230,7 @@ unsafe fn current(state: *mut WindowData, word: &Word) -> bool {
         let end = word.start + word.text.len();
         if SendMessageW(edit, 2006, 0, 0) <= end as isize { return false; }
         if text_at(edit, word.start, end).as_deref() != Some(word.text.as_str()) { return false; }
+        if technical_at(edit, word.start, end) { return false; }
         SendMessageW(edit, 2266, word.start, 1) == word.start as isize
             && SendMessageW(edit, 2267, word.start, 1) == end as isize
     }

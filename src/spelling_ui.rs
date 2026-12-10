@@ -146,9 +146,11 @@ unsafe fn scan(hwnd: HWND, state: &mut DialogState, cursor: u32, direction: Dire
         let worker = std::thread::Builder::new().name("nr-spellcheck".into()).spawn(move || {
             let result = (|| {
                 let issues = spellcheck::check_with_ignored(&language, &snapshot, &ignored)?;
+                let technical = rust_notepad::spell_context::technical_spans(&snapshot);
+                let mut issues = issues.into_iter().filter(|issue| !rust_notepad::spell_context::contains_issue(&technical, issue.start, issue.length));
                 let issue = match direction {
-                    Direction::Next => issues.into_iter().find(|issue| issue.start.saturating_add(issue.length) > cursor),
-                    Direction::Previous => issues.into_iter().rev().find(|issue| issue.start < cursor),
+                    Direction::Next => issues.find(|issue| issue.start.saturating_add(issue.length) > cursor),
+                    Direction::Previous => issues.rev().find(|issue| issue.start < cursor),
                 };
                 let Some(issue) = issue else { return Ok(WorkerResult::Checked(None)); };
                 let units: Vec<u16> = snapshot.encode_utf16().collect();

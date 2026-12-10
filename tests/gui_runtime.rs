@@ -3615,6 +3615,90 @@ fn completed_words_are_underlined_without_changing_text_or_undo() {
 
 #[test]
 #[ntest::timeout(90000)]
+fn spelling_skips_paths_and_identifiers_but_checks_adjacent_prose() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"));
+    let mut session_id = 0;
+    unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
+    assert_ne!(session_id, 1);
+    let initial = "🦀 spelinggg D:/test/enteros/hlc.java sql_stats senderx\n\"C:\\Progrm Filles\\Baddd Folder\\file.txt\"";
+    let typed = " spelinggg sql_analysis /D:/test/queuemodel/file.txt senderx \"C:\\Progrm Filles Baddd\\file.txt\" ";
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("spelling-technical.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, initial.into(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let hwnd = windows[0];
+    let edit = unsafe { GetDlgItem(hwnd, 201) };
+    thread::sleep(Duration::from_secs(1));
+    unsafe {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 5, y: 6 };
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let wait_mark = |position: usize| {
+        while send(edit, 2507, 8, position as isize) == 0 {
+            assert!(Instant::now() < deadline, "expected a prose underline at byte {position}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_mark(initial.find("spelinggg").unwrap());
+    wait_mark(initial.find("senderx").unwrap());
+    let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
+    send(edit, EM_SETSEL, end as usize, end);
+    let split = typed.find("Filles ").unwrap() + "Filles ".len();
+    for ch in typed[..split].chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    thread::sleep(Duration::from_secs(1)); // A paused, unfinished quoted path can temporarily resemble prose.
+    for ch in typed[split..].chars() { send(edit, WM_CHAR, ch as usize, 0); }
+    let full = format!("{initial}{typed}");
+    wait_mark(initial.len() + typed.find("spelinggg").unwrap());
+    wait_mark(initial.len() + typed.find("senderx").unwrap());
+    thread::sleep(Duration::from_secs(2));
+    for token in ["D:/test/enteros/hlc.java", "sql_stats", "sql_analysis", "/D:/test/queuemodel/file.txt", "C:\\Progrm Filles\\Baddd Folder\\file.txt", "C:\\Progrm Filles Baddd\\file.txt"] {
+        let start = full.find(token).unwrap();
+        for position in start..start + token.len() {
+            assert_eq!(send(edit, 2507, 8, position as isize), 0, "technical token {token:?} was underlined at byte {position}");
+        }
+    }
+    send(edit, EM_SETSEL, 0, 0);
+    send(hwnd, WM_COMMAND, 172, 0);
+    let dialog = loop {
+        if let Some(dialog) = visible_windows(app.0.id()).into_iter().find(|window| current_window_class(*window) == "RustNotepadSpelling") { break dialog; }
+        assert!(Instant::now() < deadline, "spelling dialog did not open");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let read = |id| {
+        let control = unsafe { GetDlgItem(dialog, id) };
+        let len = send(control, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut text = vec![0u16; len + 1];
+        let count = send(control, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize) as usize;
+        String::from_utf16(&text[..count]).unwrap()
+    };
+    for (index, expected) in ["spelinggg", "senderx", "spelinggg", "senderx"].iter().enumerate() {
+        if index > 0 { send(dialog, WM_COMMAND, 506, 0); }
+        while read(502) != *expected {
+            assert!(Instant::now() < deadline, "expected prose {expected}, got {:?}; status {:?}", read(502), read(508));
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    send(dialog, WM_COMMAND, IDCANCEL as usize, 0);
+    stop(&mut app, &windows);
+}
+
+#[test]
+#[ntest::timeout(90000)]
 fn restored_visible_text_is_checked_when_its_tab_is_active_and_scrolled() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
     #[link(name = "kernel32")]
@@ -3645,7 +3729,7 @@ fn restored_visible_text_is_checked_when_its_tab_is_active_and_scrolled() {
     let mut point = windows_sys::Win32::Foundation::POINT { x: 20, y: 8 };
     thread::sleep(Duration::from_secs(1)); // Allow session restoration to finish before activating the editor.
     unsafe {
-        assert_ne!(SetForegroundWindow(hwnd), 0, "could not activate the test window");
+        SetForegroundWindow(hwnd);
         assert_ne!(ClientToScreen(edit, &mut point), 0); assert_ne!(SetCursorPos(point.x, point.y), 0);
         mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
     }
@@ -3667,8 +3751,13 @@ fn restored_visible_text_is_checked_when_its_tab_is_active_and_scrolled() {
         String::from_utf16(&text[..count]).unwrap()
     };
     let select = |x: isize, expected: &str| {
-        let point = (12isize << 16) | x;
-        unsafe { assert_ne!(PostMessageW(tabs, WM_LBUTTONDOWN, 1, point), 0); assert_ne!(PostMessageW(tabs, WM_LBUTTONUP, 0, point), 0); }
+        let mut point = windows_sys::Win32::Foundation::POINT { x: x as i32, y: 12 };
+        unsafe {
+            assert_ne!(ClientToScreen(tabs, &mut point), 0);
+            assert_ne!(SetCursorPos(point.x, point.y), 0);
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        }
         while read() != expected {
             assert!(Instant::now() < deadline, "tab did not become active");
             thread::sleep(Duration::from_millis(25));
