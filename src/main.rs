@@ -820,7 +820,9 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, message: u32, wparam: WPARAM
     }
 }
 
-unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: LPARAM, suggestions: Option<&[String]>) -> Option<usize> {
+enum EditorMenuChoice { Suggestion(usize), AddToDictionary }
+
+unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: LPARAM, suggestions: Option<&[String]>) -> Option<EditorMenuChoice> {
     unsafe {
         let parent = GetParent(edit);
         let menu = CreatePopupMenu();
@@ -838,8 +840,10 @@ unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: L
         }
         if let Err(error) = menu_icons::apply_popup(menu) { alert(parent, error); }
         const SUGGESTION_BASE: usize = 60000;
+        const ADD_DICTIONARY: usize = 59999;
         if let Some(suggestions) = suggestions {
             InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, ptr::null());
+            InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ADD_DICTIONARY, wide("Add to Windows dictionary").as_ptr());
             if suggestions.is_empty() {
                 InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_GRAYED, 0, wide("No spelling suggestions").as_ptr());
             } else {
@@ -854,7 +858,8 @@ unsafe fn show_editor_context_menu(edit: HWND, state: *mut WindowData, lparam: L
         }
         let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, parent, ptr::null());
         DestroyMenu(menu);
-        if command as usize >= SUGGESTION_BASE { return Some(command as usize - SUGGESTION_BASE); }
+        if command as usize == ADD_DICTIONARY { return Some(EditorMenuChoice::AddToDictionary); }
+        if command as usize >= SUGGESTION_BASE { return Some(EditorMenuChoice::Suggestion(command as usize - SUGGESTION_BASE)); }
         if command != 0 && IsWindow(parent) != 0 { SendMessageW(parent, WM_COMMAND, command as usize, 0); }
         None
     }

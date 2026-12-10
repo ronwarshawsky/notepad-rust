@@ -8,6 +8,7 @@ use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 
 const TIMER: usize = 0x4e58;
 const MENU_TIMER: usize = 0x4e59;
+const DICTIONARY_TIMER: usize = 0x4e5b;
 const INDICATOR: usize = 8;
 static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 static MENU_BUSY: AtomicBool = AtomicBool::new(false);
@@ -25,9 +26,10 @@ pub(super) struct SpellTip {
     last_correction: Option<Word>,
     menu_queued: Option<MenuRequest>,
     menu_pending: Option<(MenuRequest, Receiver<Result<Vec<Candidate>, String>>)>,
+    dictionary_pending: Option<Receiver<Result<String, String>>>,
 }
 impl SpellTip {
-    pub(super) fn new() -> Self { Self { queued: None, pending: None, shown: None, last_correction: None, menu_queued: None, menu_pending: None } }
+    pub(super) fn new() -> Self { Self { queued: None, pending: None, shown: None, last_correction: None, menu_queued: None, menu_pending: None, dictionary_pending: None } }
 }
 
 unsafe fn word_at(state: *mut WindowData, position: isize) -> Option<Word> {
@@ -232,15 +234,57 @@ unsafe fn menu_timer(owner: HWND, state: *mut WindowData) {
             let labels: Vec<String> = candidates.iter().map(|candidate| candidate.replacement.clone()).collect();
             let selected = show_editor_context_menu(edit, state, request.point, Some(&labels));
             if IsWindow(owner) != 0 && data(owner) == state {
-                if let Some(candidate) = selected.and_then(|index| candidates.get(index)).cloned() {
-                    apply(owner, state, request.word, candidate);
+                match selected {
+                    Some(EditorMenuChoice::Suggestion(index)) => {
+                        if let Some(candidate) = candidates.get(index).cloned() { apply(owner, state, request.word, candidate); }
+                    }
+                    Some(EditorMenuChoice::AddToDictionary) if current(state, &request.word) => {
+                        add_to_dictionary(owner, state, request.word);
+                    }
+                    _ => {}
                 }
             }
         }
     }
 }
 
+unsafe fn add_to_dictionary(owner: HWND, state: *mut WindowData, word: Word) {
+    unsafe {
+        let mut tip = (*state).spell_tip.borrow_mut();
+        if tip.dictionary_pending.is_some() { alert(owner, "A dictionary update is already in progress."); return; }
+        if SetTimer(owner, DICTIONARY_TIMER, 100, None) == 0 { alert(owner, "Could not monitor the dictionary update."); return; }
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new().name("nr-context-dictionary".into()).spawn(move || {
+            let result = spellcheck::add_to_dictionary(&word.language, &word.text).map(|()| {
+                auto_spelling::dictionary_changed();
+                word.text
+            });
+            let _ = sender.send(result);
+        }) {
+            Ok(_) => tip.dictionary_pending = Some(receiver),
+            Err(error) => { KillTimer(owner, DICTIONARY_TIMER); alert(owner, &format!("Could not start the dictionary update: {error}")); }
+        }
+    }
+}
+
 pub(super) unsafe fn timer(owner: HWND, state: *mut WindowData, id: usize) -> bool {
+    if id == DICTIONARY_TIMER {
+        unsafe {
+            let result = {
+                let mut tip = (*state).spell_tip.borrow_mut();
+                match tip.dictionary_pending.as_ref().map(Receiver::try_recv) {
+                    Some(Err(TryRecvError::Empty)) => None,
+                    Some(Ok(result)) => { tip.dictionary_pending = None; Some(result) },
+                    _ => { tip.dictionary_pending = None; Some(Err("The dictionary update stopped unexpectedly.".into())) },
+                }
+            };
+            if let Some(result) = result {
+                KillTimer(owner, DICTIONARY_TIMER);
+                match result { Ok(word) => auto_spelling::forget_word(state, &word), Err(error) => alert(owner, &error) }
+            }
+        }
+        return true;
+    }
     if id == MENU_TIMER { unsafe { menu_timer(owner, state); } return true; }
     if id != TIMER { return false; }
     unsafe {

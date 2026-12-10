@@ -3755,6 +3755,7 @@ fn ctrl_v_checks_pasted_text_in_bounded_background_batches() {
 #[test]
 #[ntest::timeout(90000)]
 fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
     assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"), "this test moves the background desktop pointer");
     let suggestion = rust_notepad::spellcheck::suggestions("en-US", "senderx").unwrap().into_iter().next().unwrap();
@@ -3771,6 +3772,14 @@ fn hovering_a_misspelling_offers_a_clickable_undoable_correction() {
     let mut app = start(&session);
     let windows = wait_for_windows(&mut app, 1);
     let edit = unsafe { GetDlgItem(windows[0], 201) };
+    thread::sleep(Duration::from_secs(1));
+    unsafe {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 5, y: 6 };
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
     let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
     send(edit, EM_SETSEL, end as usize, end);
     for ch in input.chars() { send(edit, WM_CHAR, ch as usize, 0); }
@@ -3816,7 +3825,7 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     use windows::{core::Interface, Win32::{Foundation::HWND as AutomationHwnd,
         System::{Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED}, Variant::VARIANT},
         UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}}};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP};
     #[link(name = "kernel32")]
     unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
     assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
@@ -3839,6 +3848,14 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     let mut app = start(&session);
     let windows = wait_for_windows(&mut app, 1);
     let edit = unsafe { GetDlgItem(windows[0], 201) };
+    thread::sleep(Duration::from_secs(1));
+    unsafe {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 5, y: 6 };
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
     let end = send(edit, WM_GETTEXTLENGTH, 0, 0);
     send(edit, EM_SETSEL, end as usize, end);
     for ch in input.chars() { send(edit, WM_CHAR, ch as usize, 0); }
@@ -3874,6 +3891,7 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
         let names: Vec<(i32, String)> = (1..=count).filter_map(|index| accessible.get_accName(&VARIANT::from(index)).ok().map(|name| (index, name.to_string()))).collect();
         assert!(names.iter().any(|(_, name)| name == expected), "missing contextual suggestion: {names:?}");
         assert!(names.iter().any(|(_, name)| provider_choices.contains(name)), "missing Windows provider suggestion: {names:?}");
+        assert!(names.iter().any(|(_, name)| name == "Add to Windows dictionary"), "missing dictionary action: {names:?}");
         assert!(names.iter().any(|(_, name)| name.contains("Undo")), "the usual editing commands must remain available: {names:?}");
         let index = names.iter().find(|(_, name)| name == expected).unwrap().0;
         accessible.accDoDefaultAction(&VARIANT::from(index)).unwrap();
@@ -3895,6 +3913,103 @@ fn spelling_context_menu_offers_split_word_and_provider_suggestions() {
     assert_ne!(send(edit, 2507, 8, 7), 0, "undo should restore the original spelling marker");
     stop(&mut app, &windows);
     }
+}
+
+#[test]
+#[ntest::timeout(90000)]
+fn spelling_context_menu_adds_word_to_windows_dictionary() {
+    use windows::{core::Interface, Win32::{Foundation::HWND as AutomationHwnd,
+        System::{Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED}, Variant::VARIANT},
+        UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}}};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32; }
+    assert_eq!(std::env::var("NR_GUI_TEST").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_GUI_BACKGROUND").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("NR_DICTIONARY_TEST").as_deref(), Ok("1"));
+    let mut session_id = 0;
+    unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut session_id), 0); }
+    assert_ne!(session_id, 1, "refusing to inject input on the user's desktop");
+    let number = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let suffix: String = (0..24).map(|shift| (b'a' + ((number >> (shift * 4)) & 15) as u8) as char).collect();
+    let word = format!("nrcontexttest{suffix}");
+    let flagged = || rust_notepad::spellcheck::check("en-US", &word).unwrap().iter().any(|issue| issue.start == 0 && issue.length as usize == word.len());
+    assert!(flagged(), "the test word must not already exist in the dictionary");
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Err(error) = rust_notepad::spellcheck::remove_from_dictionary("en-US", &self.0) {
+                eprintln!("Could not remove the temporary dictionary entry: {error}");
+            }
+        }
+    }
+    let cleanup = Cleanup(word.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("context-dictionary.sqlite");
+    {
+        let mut editor = Editor::open(&session).unwrap();
+        editor.set_resident_enabled(false).unwrap();
+        let window = editor.new_window().unwrap();
+        let id = window.id.clone(); let tab = window.tabs[0].id.clone();
+        editor.edit(&id, &tab, word.clone(), 0, 0).unwrap();
+    }
+    let mut app = start(&session);
+    let windows = wait_for_windows(&mut app, 1);
+    let edit = unsafe { GetDlgItem(windows[0], 201) };
+    thread::sleep(Duration::from_secs(1));
+    unsafe {
+        SetForegroundWindow(windows[0]);
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 5, y: 6 };
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+    send(edit, EM_SETSEL, word.len(), word.len() as isize);
+    send(edit, WM_CHAR, ' ' as usize, 0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(edit, 2507, 8, 0) == 0 {
+        assert!(Instant::now() < deadline, "test word was not underlined");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let x = send(edit, 2164, 0, 0) as i32 + 5;
+    let y = send(edit, 2165, 0, 0) as i32 + 6;
+    let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+    unsafe {
+        assert_ne!(ClientToScreen(edit, &mut point), 0);
+        assert_ne!(SetCursorPos(point.x, point.y), 0);
+        mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    }
+    let popup = loop {
+        if let Some(window) = visible_windows(app.0.id()).into_iter().find(|window| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) } as usize;
+            String::from_utf16_lossy(&class[..n]) == "#32768"
+        }) { break window; }
+        assert!(Instant::now() < deadline, "spelling context menu did not appear");
+        thread::sleep(Duration::from_millis(25));
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(AutomationHwnd(popup), (-4i32) as u32, &IAccessible::IID, &mut raw).unwrap();
+        let accessible = IAccessible::from_raw(raw);
+        let index = (1..=accessible.accChildCount().unwrap())
+            .find(|index| accessible.get_accName(&VARIANT::from(*index)).ok().is_some_and(|name| name.to_string() == "Add to Windows dictionary"))
+            .expect("dictionary action is missing");
+        accessible.accDoDefaultAction(&VARIANT::from(index)).unwrap();
+        drop(accessible); CoUninitialize();
+    }
+    while flagged() || send(edit, 2507, 8, 0) != 0 {
+        assert!(Instant::now() < deadline, "word was not added or its underline remained");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(send(edit, WM_GETTEXTLENGTH, 0, 0), (word.len() + 1) as isize, "dictionary action must not edit text");
+    stop(&mut app, &windows);
+    rust_notepad::spellcheck::remove_from_dictionary("en-US", &word).expect("could not remove temporary dictionary entry");
+    std::mem::forget(cleanup);
+    assert!(flagged(), "temporary dictionary entry was not removed");
 }
 
 #[test]
